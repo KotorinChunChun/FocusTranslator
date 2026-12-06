@@ -67,6 +67,7 @@ pub struct App {
     pub overlay: HWND,
     pub generation: u64,
     hold: bool,
+    wait_for_hold_release: bool,
     pub mode: Mode,
     /// サイクル開始時のカーソル位置(行逸脱監視用)
     pub origin: POINT,
@@ -200,6 +201,7 @@ pub fn init(cfg: Config, instance: HINSTANCE, main: HWND, overlay: HWND) {
             overlay,
             generation: 0,
             hold: false,
+            wait_for_hold_release: false,
             mode: Mode::Idle,
             hold_start: None,
             origin: POINT::default(),
@@ -253,6 +255,21 @@ pub unsafe extern "system" fn wndproc(
     match msg {
         crate::text_capture::WM_KEY => {
             with_app(|app| crate::text_capture::handle_key(wparam.0, &app.cfg));
+            LRESULT(0)
+        }
+        crate::text_capture::WM_INSTANT_COPY => {
+            let request = unsafe { crate::text_capture::take_shortcut(lparam) };
+            if !crate::settings::is_open() && !region::is_open() {
+                with_app(|app| {
+                    app.wait_for_hold_release = true;
+                    app.hold = false;
+                    app.hold_start = None;
+                    if app.mode != Mode::Idle && app.mode != Mode::Pinned {
+                        close_overlay(app);
+                    }
+                    crate::text_capture::handle_shortcut(*request, &app.cfg);
+                });
+            }
             LRESULT(0)
         }
         crate::text_capture::WM_MOUSE => {
@@ -419,8 +436,11 @@ pub fn tick() {
         return;
     }
     tick_edit_undo_hotkey();
+    let shortcut_armed = crate::text_capture::shortcut_armed();
     let action = with_app(|app| {
-        let down = configured_key_down(&app.cfg.hold_key, &app.cfg.hold_key2);
+        let held = configured_key_down(&app.cfg.hold_key, &app.cfg.hold_key2);
+        app.wait_for_hold_release = held && (shortcut_armed || app.wait_for_hold_release);
+        let down = held && !app.wait_for_hold_release;
         let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
 
         // ピン留め中は前面ウィンドウに依存せずESCで閉じる。
@@ -463,11 +483,11 @@ pub fn tick() {
         worker::recognize_cycle(generation, x, y, target, cfg, main);
     }
 
-    tick_detect();
+    tick_detect(shortcut_armed || with_app(|app| app.wait_for_hold_release).unwrap_or(false));
 }
 
 /// 領域検出モード (デバッグ) のポーリング
-fn tick_detect() {
+fn tick_detect(suppress: bool) {
     let action = with_app(|app| {
         let preview_conflicts = Config::key_conditions_conflict(
             &app.cfg.hold_key,
@@ -480,7 +500,7 @@ fn tick_detect() {
             || (app.cfg.preview_detect_enabled
                 && !preview_conflicts
                 && configured_key_down(&app.cfg.detect_key, &app.cfg.detect_key2));
-        if !down {
+        if suppress || !down {
             if app.detect_on {
                 app.detect_on = false;
                 app.detect_busy = false;

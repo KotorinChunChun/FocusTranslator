@@ -239,6 +239,8 @@ pub struct Config {
     pub hold_key2: String,
     /// 押下中の対象表示と解放時コピーに使う単独キー。
     pub text_capture_key: String,
+    pub instant_text_shortcut: String,
+    pub instant_image_shortcut: String,
     /// GetAsyncKeyState の監視周期 (ms)
     pub poll_ms: u32,
     /// ホールドピン留めまでの秒数 (既定: 3秒)
@@ -514,6 +516,8 @@ impl Default for Config {
             hold_key: "RCtrl".into(),
             hold_key2: "なし".into(),
             text_capture_key: "F8".into(),
+            instant_text_shortcut: crate::copy_shortcuts::DEFAULT_TEXT.into(),
+            instant_image_shortcut: crate::copy_shortcuts::DEFAULT_IMAGE.into(),
             poll_ms: 100,
             pin_hold_seconds: 3,
             region_hotkey: "Ctrl+Alt+Shift+T".into(),

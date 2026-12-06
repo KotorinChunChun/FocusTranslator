@@ -3,6 +3,7 @@
 use crate::{
     config::Config,
     copy_recognition::{self, Target},
+    copy_shortcuts::{Keyboard, Kind, Shortcuts},
     detect,
 };
 use std::{
@@ -20,6 +21,7 @@ use windows::Win32::{
 
 pub const WM_KEY: u32 = WM_APP + 60;
 pub const WM_MOUSE: u32 = WM_APP + 61;
+pub const WM_INSTANT_COPY: u32 = WM_APP + 62;
 const TIMER: usize = 60;
 static MAIN: AtomicIsize = AtomicIsize::new(0);
 static KEY: AtomicI32 = AtomicI32::new(0);
@@ -74,10 +76,31 @@ struct Job {
     point: POINT,
     selection: Option<RECT>,
     cfg: Config,
+    kind: Kind,
+    clipboard_sequence: Option<u32>,
+}
+enum CopyResult {
+    Text(Target),
+    Image(Vec<u8>),
+}
+enum ClipboardData {
+    Text(String),
+    Image(Vec<u8>),
+}
+struct PendingClipboard {
+    data: ClipboardData,
+    deadline: Instant,
+    sequence: Option<u32>,
 }
 struct Answer {
     ticket: Ticket,
-    target: Result<Option<Target>, String>,
+    target: Result<Option<CopyResult>, String>,
+    clipboard_sequence: Option<u32>,
+}
+pub struct InstantCopy {
+    kind: Kind,
+    point: POINT,
+    clipboard_sequence: u32,
 }
 struct MouseEvent {
     down: bool,
@@ -98,12 +121,23 @@ struct Controller {
     drag_start: Option<POINT>,
     selection: Option<RECT>,
     last_probe: Instant,
-    clipboard: Option<(String, Instant)>,
+    clipboard: Option<PendingClipboard>,
 }
-thread_local! {static STATE:RefCell<Option<Controller>>=const{RefCell::new(None)};}
+thread_local! {
+    static STATE: RefCell<Option<Controller>> = const { RefCell::new(None) };
+    static COPY_KEYS: RefCell<Keyboard> = RefCell::new(Keyboard::default());
+}
 
 pub fn configure(cfg: &Config, instance: HINSTANCE, main: HWND) {
     cancel();
+    COPY_KEYS.with(|keys| {
+        keys.borrow_mut().shortcuts = Shortcuts::parse(
+            &cfg.instant_text_shortcut,
+            &cfg.instant_image_shortcut,
+            cfg.region_hotkey_parsed(),
+        )
+        .unwrap_or_default();
+    });
     KEY.store(cfg.text_capture_vk(), Ordering::Release);
     MAIN.store(main.0 as isize, Ordering::Release);
     STATE.with(|state| {
@@ -121,12 +155,26 @@ pub fn configure(cfg: &Config, instance: HINSTANCE, main: HWND) {
             }
             let mut engine = None;
             while let Ok(job) = incoming.recv() {
-                let target =
-                    copy_recognition::recognize(job.point, job.selection, &job.cfg, &mut engine);
+                let target = match job.kind {
+                    Kind::Text => {
+                        copy_recognition::recognize(job.point, job.selection, &job.cfg, &mut engine)
+                            .map(|hit| hit.map(CopyResult::Text))
+                    }
+                    Kind::Image => {
+                        copy_recognition::recognize_image(job.point, &job.cfg, &mut engine).map(
+                            |hit| {
+                                hit.as_ref()
+                                    .and_then(crate::util::encode_clipboard_dib)
+                                    .map(CopyResult::Image)
+                            },
+                        )
+                    }
+                };
                 if outgoing
                     .send(Answer {
                         ticket: job.ticket,
                         target,
+                        clipboard_sequence: job.clipboard_sequence,
                     })
                     .is_err()
                 {
@@ -184,6 +232,36 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
         let vk = event.vkCode as i32;
         let up = event.flags.contains(LLKHF_UP);
+        let enabled = !crate::settings::is_open() && !crate::region::is_open();
+        let (consumed, shortcut) =
+            COPY_KEYS.with(|keys| keys.borrow_mut().event(vk as usize, up, enabled));
+        if let Some(kind) = shortcut
+            && let Some(point) = cursor()
+        {
+            let request = Box::new(InstantCopy {
+                kind,
+                point,
+                clipboard_sequence: clipboard_sequence(),
+            });
+            let request = Box::into_raw(request);
+            if unsafe {
+                PostMessageW(
+                    Some(HWND(MAIN.load(Ordering::Acquire) as *mut _)),
+                    WM_INSTANT_COPY,
+                    WPARAM(0),
+                    LPARAM(request as isize),
+                )
+            }
+            .is_err()
+            {
+                unsafe {
+                    drop(Box::from_raw(request));
+                }
+            }
+        }
+        if consumed {
+            return LRESULT(1);
+        }
         if vk == KEY.load(Ordering::Acquire) && vk != 0
             || vk == HELD.load(Ordering::Acquire) && vk != 0
         {
@@ -261,6 +339,41 @@ fn cursor() -> Option<POINT> {
         GetCursorPos(&mut p).ok()?;
     }
     Some(p)
+}
+
+pub fn shortcut_armed() -> bool {
+    !crate::settings::is_open()
+        && !crate::region::is_open()
+        && COPY_KEYS.with(|keys| keys.borrow().armed())
+}
+
+fn clipboard_sequence() -> u32 {
+    unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
+}
+
+/// WM_INSTANT_COPYが所有権を引き継いだ要求を取り出す。
+pub unsafe fn take_shortcut(lparam: LPARAM) -> Box<InstantCopy> {
+    unsafe { Box::from_raw(lparam.0 as *mut InstantCopy) }
+}
+
+pub fn handle_shortcut(request: InstantCopy, cfg: &Config) {
+    cancel();
+    STATE.with(|state| {
+        if let Some(st) = state.borrow_mut().as_mut() {
+            st.flow.begin();
+            st.flow.release();
+            st.awaiting_final = true;
+            st.desired = Some(Job {
+                ticket: st.flow.ticket(),
+                point: request.point,
+                selection: None,
+                cfg: cfg.clone(),
+                kind: request.kind,
+                clipboard_sequence: Some(request.clipboard_sequence),
+            });
+            st.dispatch();
+        }
+    });
 }
 
 pub fn handle_key(kind: usize, cfg: &Config) {
@@ -343,30 +456,49 @@ pub fn tick(cfg: &Config) {
             if answer.ticket.final_copy {
                 st.awaiting_final = false;
             }
-            match answer.target {
-                Ok(Some(target)) if !target.text.trim().is_empty() => {
+            let data = match answer.target {
+                Ok(Some(CopyResult::Text(target))) if !target.text.trim().is_empty() => {
                     if answer.ticket.final_copy {
-                        st.clipboard =
-                            Some((target.text, Instant::now() + Duration::from_millis(600)));
+                        Some(ClipboardData::Text(target.text))
                     } else {
                         st.paint(target.rects);
+                        None
                     }
                 }
+                Ok(Some(CopyResult::Image(dib))) => Some(ClipboardData::Image(dib)),
                 Ok(_) => {
                     if st.flow.holding {
                         st.paint(Vec::new());
                     }
+                    None
                 }
                 Err(error) => {
                     if st.flow.holding {
                         st.paint(Vec::new());
                     }
-                    crate::util::app_log(&format!("テキストキャプチャ: {error}"));
+                    crate::util::app_log(&format!("コピー用キャプチャ: {error}"));
+                    None
                 }
+            };
+            if let Some(data) = data {
+                st.clipboard = Some(PendingClipboard {
+                    data,
+                    deadline: Instant::now() + Duration::from_millis(600),
+                    sequence: answer.clipboard_sequence,
+                });
             }
         }
-        if let Some((text, deadline)) = &st.clipboard {
-            if crate::util::set_clipboard_text(st.main, text) || Instant::now() >= *deadline {
+        if let Some(pending) = &st.clipboard {
+            let expired = Instant::now() >= pending.deadline
+                || pending
+                    .sequence
+                    .is_some_and(|sequence| sequence != clipboard_sequence());
+            let written = !expired
+                && match &pending.data {
+                    ClipboardData::Text(text) => crate::util::set_clipboard_text(st.main, text),
+                    ClipboardData::Image(dib) => crate::util::set_clipboard_dib(st.main, dib),
+                };
+            if expired || written {
                 st.clipboard = None;
             }
         }
@@ -394,17 +526,22 @@ pub fn tick(cfg: &Config) {
                 st.cancel();
             }
         }
-        if !st.busy {
-            if let Some(job) = st.desired.take() {
-                st.last_probe = Instant::now();
-                if st.jobs.send(job).is_ok() {
-                    st.busy = true;
-                }
-            }
-        }
+        st.dispatch();
     });
 }
 impl Controller {
+    fn dispatch(&mut self) {
+        if !self.busy
+            && let Some(job) = self.desired.take()
+        {
+            self.last_probe = Instant::now();
+            self.busy = self.jobs.send(job).is_ok();
+            if !self.busy {
+                self.cancel();
+            }
+        }
+    }
+
     fn request(&mut self, point: POINT, selection: Option<RECT>, cfg: &Config) {
         let point = selection
             .map(|r| POINT {
@@ -417,6 +554,8 @@ impl Controller {
             point,
             selection,
             cfg: cfg.clone(),
+            kind: Kind::Text,
+            clipboard_sequence: None,
         });
     }
     fn paint(&self, rects: Vec<RECT>) {

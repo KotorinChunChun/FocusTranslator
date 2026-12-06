@@ -10,6 +10,7 @@ mod chip_handler;
 mod clipboard_text;
 mod config;
 mod copy_recognition;
+mod copy_shortcuts;
 mod detect;
 mod engine;
 mod gpu_detect;

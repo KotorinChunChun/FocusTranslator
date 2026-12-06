@@ -61,6 +61,8 @@ const IDC_DETECT_KEY2: i32 = 188;
 /// キャプチャキーとプレビューキーの競合をモーダル表示せず案内する赤字ラベル。
 const IDC_KEY_CONFLICT: i32 = 189;
 const IDC_TEXT_CAPTURE_KEY: i32 = 190;
+const IDC_INSTANT_TEXT: i32 = 191;
+const IDC_INSTANT_IMAGE: i32 = 192;
 const TEXT_CAPTURE_KEYS: [&str; 8] = [
     "F8", "F9", "F10", "RCtrl", "LCtrl", "RShift", "RAlt", "なし",
 ];
@@ -296,7 +298,7 @@ const GROUP4_Y: i32 = GROUP3_Y + GROUP3_H + GROUP_GAP;
 const GROUP4_H: i32 = GROUP2_H; // グループ2と下端を揃える
 
 const GROUP5_Y: i32 = 8;
-const GROUP5_H: i32 = 272; // 8行 (最終行はボタン高26) + 下余白14 (SPECv0.5.5で接続確認行を追加)
+const GROUP5_H: i32 = 302; // 左列のショートカット設定を含む上段の共通高さ
 const GROUP6_Y: i32 = GROUP5_Y + GROUP5_H + GROUP_GAP;
 const GROUP6_H: i32 = 296; // 9行 (最終行はチェックボックス) + 下余白14 (SPECv0.5.5で削除ボタン行を追加)
 
@@ -366,6 +368,12 @@ fn build_controls(h: HWND, inst: HINSTANCE) {
         y += STEP;
         label(h, inst, "テキストキャプチャキー", lx, y + 2, 140);
         combo(h, inst, cx, y, 90, IDC_TEXT_CAPTURE_KEY);
+        y += STEP;
+        label(h, inst, "文字コピーのキー", lx, y + 2, 140);
+        edit(h, inst, cx, y, 228, IDC_INSTANT_TEXT);
+        y += STEP;
+        label(h, inst, "画像コピーのキー", lx, y + 2, 140);
+        edit(h, inst, cx, y, 228, IDC_INSTANT_IMAGE);
         y += STEP;
         ctl(
             h,
@@ -1048,10 +1056,12 @@ fn populate(h: HWND) {
         .position(|key| *key == cfg.text_capture_key)
         .unwrap_or(TEXT_CAPTURE_KEYS.len() - 1);
     combo_fill(h, IDC_TEXT_CAPTURE_KEY, &TEXT_CAPTURE_KEYS, text_key_index);
+    set_ctl_text(h, IDC_INSTANT_TEXT, &cfg.instant_text_shortcut);
+    set_ctl_text(h, IDC_INSTANT_IMAGE, &cfg.instant_image_shortcut);
+    set_ctl_text(h, IDC_HOTKEY, &cfg.region_hotkey);
     populate_key_combos(h, &cfg);
     set_ctl_text(h, IDC_POLL, &cfg.poll_ms.to_string());
     set_ctl_text(h, IDC_PIN_HOLD, &cfg.pin_hold_seconds.to_string());
-    set_ctl_text(h, IDC_HOTKEY, &cfg.region_hotkey);
     combo_fill(
         h,
         IDC_OCR,
@@ -2253,8 +2263,21 @@ fn save(h: HWND, ask_consent: bool) {
         .clamp(20, 1000);
     cfg.pin_hold_seconds = get_ctl_text(h, IDC_PIN_HOLD).trim().parse().unwrap_or(3);
     let hk = get_ctl_text(h, IDC_HOTKEY);
-    if crate::config::parse_hotkey(&hk).is_some() {
-        cfg.region_hotkey = hk.trim().to_string();
+    let region = crate::config::parse_hotkey(&hk);
+    let text = get_ctl_text(h, IDC_INSTANT_TEXT);
+    let image = get_ctl_text(h, IDC_INSTANT_IMAGE);
+    if crate::copy_shortcuts::Shortcuts::parse(
+        &text,
+        &image,
+        region.unwrap_or_else(|| cfg.region_hotkey_parsed()),
+    )
+    .is_ok()
+    {
+        cfg.instant_text_shortcut = text.trim().into();
+        cfg.instant_image_shortcut = image.trim().into();
+        if region.is_some() {
+            cfg.region_hotkey = hk.trim().into();
+        }
     }
     cfg.default_ocr = OCR_KEYS[combo_sel(h, IDC_OCR).min(OCR_KEYS.len() - 1)].to_string();
     cfg.default_translator = TR_KEYS[combo_sel(h, IDC_TR).min(TR_KEYS.len() - 1)].to_string();
@@ -2363,7 +2386,16 @@ fn selected_text_capture_key(h: HWND) -> &'static str {
 
 fn update_key_conflict_label(h: HWND) {
     let (hold_first, hold_second, preview_first, preview_second) = current_key_conditions(h);
-    let message = if Config::key_conditions_conflict(
+    let region = crate::config::parse_hotkey(&get_ctl_text(h, IDC_HOTKEY))
+        .unwrap_or_else(|| Config::load().region_hotkey_parsed());
+    let shortcuts = crate::copy_shortcuts::Shortcuts::parse(
+        &get_ctl_text(h, IDC_INSTANT_TEXT),
+        &get_ctl_text(h, IDC_INSTANT_IMAGE),
+        region,
+    );
+    let message = if let Err(message) = shortcuts {
+        message
+    } else if Config::key_conditions_conflict(
         &hold_first,
         &hold_second,
         &preview_first,
@@ -2460,7 +2492,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         apply_boss_guard(h, check_get(h, IDC_BOSS_GUARD));
                     }
                 }
-                IDC_POLL | IDC_PIN_HOLD | IDC_HOTKEY | IDC_DEEPL | IDC_GOOGLE | IDC_LOG_MAX
+                IDC_INSTANT_TEXT | IDC_INSTANT_IMAGE | IDC_HOTKEY if notif == EN_KILLFOCUS => {
+                    auto_save(h, false);
+                    update_key_conflict_label(h);
+                }
+                IDC_POLL | IDC_PIN_HOLD | IDC_DEEPL | IDC_GOOGLE | IDC_LOG_MAX
                     if notif == EN_KILLFOCUS =>
                 {
                     auto_save(h, false);

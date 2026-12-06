@@ -94,29 +94,79 @@ pub fn config_dir() -> PathBuf {
 }
 
 pub fn set_clipboard_text(hwnd: HWND, text: &str) -> bool {
+    let wide = to_wide(text);
+    let bytes = unsafe { std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2) };
+    set_clipboard_bytes(hwnd, CF_UNICODETEXT, bytes)
+}
+
+pub fn set_clipboard_dib(hwnd: HWND, dib: &[u8]) -> bool {
+    set_clipboard_bytes(hwnd, CF_DIB, dib)
+}
+
+fn set_clipboard_bytes(hwnd: HWND, format: u32, bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
     unsafe {
-        let wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
-        let bytes = wide.len() * 2;
-        let mut ok = false;
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, bytes) {
-            let ptr = GlobalLock(hmem);
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, ptr as *mut u8, bytes);
-                let _ = GlobalUnlock(hmem);
-                // 確保・変換が終わるまでは既存のクリップボードを変更しない。
-                if OpenClipboard(Some(hwnd)).is_ok() {
-                    if EmptyClipboard().is_ok() {
-                        ok = SetClipboardData(CF_UNICODETEXT, Some(HANDLE(hmem.0))).is_ok();
-                    }
-                    let _ = CloseClipboard();
-                }
-            }
-            if !ok {
-                let _ = windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(hmem.0)));
+        let Ok(memory) = GlobalAlloc(GMEM_MOVEABLE, bytes.len()) else {
+            return false;
+        };
+        let ptr = GlobalLock(memory);
+        let mut written = false;
+        if !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), ptr.cast::<u8>(), bytes.len());
+            let _ = GlobalUnlock(memory);
+            // 変換とメモリ確保が済んでから、クリップボードを開く。
+            if OpenClipboard(Some(hwnd)).is_ok() {
+                written = EmptyClipboard().is_ok()
+                    && SetClipboardData(format, Some(HANDLE(memory.0))).is_ok();
+                let _ = CloseClipboard();
             }
         }
-        ok
+        if !written {
+            let _ = windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(memory.0)));
+        }
+        written
     }
+}
+
+/// BGRA画像を Windows で貼り付け可能な24bitボトムアップDIBへ変換する。
+pub fn encode_clipboard_dib(image: &crate::capture::Captured) -> Option<Vec<u8>> {
+    use windows::Win32::Graphics::Gdi::BITMAPINFOHEADER;
+
+    let width = usize::try_from(image.width).ok()?;
+    let height = usize::try_from(image.height).ok()?;
+    let row = width.checked_mul(4)?;
+    if row == 0 || height == 0 || row.checked_mul(height)? != image.bgra.len() {
+        return None;
+    }
+    let stride = width.checked_mul(3)?.next_multiple_of(4);
+    let image_bytes = stride.checked_mul(height)?;
+    let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
+    let header = BITMAPINFOHEADER {
+        biSize: header_size as u32,
+        biWidth: i32::try_from(width).ok()?,
+        biHeight: i32::try_from(height).ok()?,
+        biPlanes: 1,
+        biBitCount: 24,
+        biSizeImage: u32::try_from(image_bytes).ok()?,
+        ..Default::default()
+    };
+    let mut result = vec![0; header_size.checked_add(image_bytes)?];
+    let header_bytes =
+        unsafe { std::slice::from_raw_parts((&raw const header).cast::<u8>(), header_size) };
+    result[..header_size].copy_from_slice(header_bytes);
+    for (src, dst) in image
+        .bgra
+        .chunks_exact(row)
+        .rev()
+        .zip(result[header_size..].chunks_exact_mut(stride))
+    {
+        for (pixel, output) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+            output.copy_from_slice(&pixel[..3]);
+        }
+    }
+    Some(result)
 }
 
 /// クリップボードの内容種別 (SPECv0.5.4 §20: 「コピー中の内容」ボタンの活性判定に使う)。
@@ -541,5 +591,26 @@ pub fn window_diag(hwnd: HWND) -> String {
         format!(
             "target[class={class:?} exe={exe:?} title={title:?}] owner[class={owner_class:?} exe={owner_exe:?} title={owner_title:?}] fg[class={fg_class:?} exe={fg_exe:?} title={fg_title:?}]"
         )
+    }
+}
+
+#[cfg(test)]
+mod clipboard_image_tests {
+    use super::*;
+
+    #[test]
+    fn instant_copy_bitmap_keeps_colors_and_row_order() {
+        let image = crate::capture::Captured {
+            width: 1,
+            height: 2,
+            bgra: vec![1, 2, 3, 255, 4, 5, 6, 255],
+        };
+        let dib = encode_clipboard_dib(&image).unwrap();
+        assert_eq!(&dib[40..], &[4, 5, 6, 0, 1, 2, 3, 0]);
+        let roundtrip = parse_dib(&dib).unwrap();
+        assert_eq!((roundtrip.width, roundtrip.height), (1, 2));
+        assert_eq!(roundtrip.bgra, image.bgra);
+        let invalid = crate::capture::Captured { width: 2, ..image };
+        assert!(encode_clipboard_dib(&invalid).is_none());
     }
 }

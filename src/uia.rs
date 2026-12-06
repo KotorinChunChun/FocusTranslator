@@ -313,6 +313,22 @@ pub struct UiaProbe {
     pub selected_text: Option<String>,
 }
 
+/// カーソル直下で画像として公開されたUIA要素だけを対象にする。
+pub fn copy_image_rect_at_point(point: POINT) -> Option<RECT> {
+    unsafe {
+        let auto: IUIAutomation =
+            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
+        let element = auto.ElementFromPoint(point).ok()?;
+        if element.CurrentIsPassword().ok()?.as_bool()
+            || element.CurrentControlType().ok()? != UIA_ImageControlTypeId
+        {
+            return None;
+        }
+        let rect = element.CurrentBoundingRectangle().ok()?;
+        crate::copy_recognition::contains(&rect, point).then_some(rect)
+    }
+}
+
 /// コピー専用。文字のない余白を最寄りの段落へ丸めない。
 pub fn copy_text_at_point(x: i32, y: i32) -> Option<(String, Vec<RECT>)> {
     unsafe {

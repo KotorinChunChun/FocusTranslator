@@ -2,9 +2,7 @@
 // クリック&ドラッグでパンニング、マウスホイールで拡大縮小(デフォルト100%)、
 // 矢印キーでのスクロールも併用できる。画像範囲外へはパン/スクロールできない。
 use std::cell::RefCell;
-use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HGLOBAL, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
-};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, COLOR_BTNFACE, CreateCompatibleBitmap,
     CreateCompatibleDC, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC, DeleteObject, EndPaint,
@@ -12,11 +10,6 @@ use windows::Win32::Graphics::Gdi::{
     MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, PAINTSTRUCT, ScreenToClient,
     SelectObject, SetStretchBltMode, StretchDIBits,
 };
-use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData,
-};
-use windows::Win32::System::Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock};
-use windows::Win32::System::Ole::CF_DIB;
 use windows::Win32::UI::Controls::SetScrollInfo;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetKeyState, ReleaseCapture, SetCapture, VK_C, VK_CONTROL, VK_DOWN, VK_ESCAPE, VK_LEFT,
@@ -425,65 +418,19 @@ fn handle_scroll_msg(h: HWND, wparam: WPARAM, horizontal: bool) {
 
 /// 現在の画像を CF_DIB (24bit ボトムアップDIB) としてクリップボードへコピーする。
 fn copy_to_clipboard(h: HWND) {
-    let img = IMG.with(|c| c.borrow().clone());
-    let Some((iw, ih, rgba)) = img else { return };
-    let iw = iw as i32;
-    let ih = ih as i32;
-    let row_stride = ((iw * 3 + 3) / 4) * 4;
-    let mut pixels = vec![0u8; (row_stride * ih) as usize];
-    for y in 0..ih {
-        let src_row = &rgba[(y as usize * iw as usize * 4)..][..iw as usize * 4];
-        // ボトムアップDIBのため上下反転して書き込む
-        let dst_y = (ih - 1 - y) as usize;
-        let dst_row = &mut pixels[(dst_y * row_stride as usize)..][..iw as usize * 3];
-        for (dst, src) in dst_row.chunks_mut(3).zip(src_row.chunks(4)) {
-            dst[0] = src[2];
-            dst[1] = src[1];
-            dst[2] = src[0];
-        }
-    }
-    let header = BITMAPINFOHEADER {
-        biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-        biWidth: iw,
-        biHeight: ih,
-        biPlanes: 1,
-        biBitCount: 24,
-        biCompression: BI_RGB.0,
-        biSizeImage: pixels.len() as u32,
-        ..Default::default()
+    let Some((width, height, mut bgra)) = IMG.with(|c| c.borrow().clone()) else {
+        return;
     };
-    unsafe {
-        let header_bytes = std::slice::from_raw_parts(
-            (&header as *const BITMAPINFOHEADER) as *const u8,
-            std::mem::size_of::<BITMAPINFOHEADER>(),
-        );
-        let total = header_bytes.len() + pixels.len();
-        if OpenClipboard(Some(h)).is_err() {
-            return;
-        }
-        let _ = EmptyClipboard();
-        if let Ok(hmem) = GlobalAlloc(GMEM_MOVEABLE, total) {
-            let ptr = GlobalLock(hmem);
-            let mut ok = false;
-            if !ptr.is_null() {
-                std::ptr::copy_nonoverlapping(
-                    header_bytes.as_ptr(),
-                    ptr as *mut u8,
-                    header_bytes.len(),
-                );
-                std::ptr::copy_nonoverlapping(
-                    pixels.as_ptr(),
-                    (ptr as *mut u8).add(header_bytes.len()),
-                    pixels.len(),
-                );
-                let _ = GlobalUnlock(hmem);
-                ok = SetClipboardData(CF_DIB.0 as u32, Some(HANDLE(hmem.0))).is_ok();
-            }
-            if !ok {
-                let _ = windows::Win32::Foundation::GlobalFree(Some(HGLOBAL(hmem.0)));
-            }
-        }
-        let _ = CloseClipboard();
+    for pixel in bgra.chunks_exact_mut(4) {
+        pixel.swap(0, 2);
+    }
+    let image = crate::capture::Captured {
+        width,
+        height,
+        bgra,
+    };
+    if let Some(dib) = crate::util::encode_clipboard_dib(&image) {
+        crate::util::set_clipboard_dib(h, &dib);
     }
 }
 
