@@ -1,5 +1,7 @@
 // 設定画面 (SPEC §12)
 use crate::config::Config;
+use crate::copy_shortcuts::Bindings;
+use crate::settings_keys as operation_keys;
 use crate::ui_helpers::*;
 use crate::util::{self, to_wide};
 use std::cell::RefCell;
@@ -21,10 +23,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{PCWSTR, w};
 
-const IDC_HOLDKEY: i32 = 101;
-const IDC_HOLDKEY2: i32 = 187;
 const IDC_POLL: i32 = 102;
-const IDC_HOTKEY: i32 = 103;
 const IDC_OCR: i32 = 104;
 const IDC_TR: i32 = 105;
 const IDC_LANG: i32 = 106;
@@ -56,16 +55,6 @@ const IDC_PROF_URL: i32 = 138;
 const IDC_PROF_KEY: i32 = 139;
 const IDC_PROF_TYPE: i32 = 140;
 const IDC_DETECT_MODE: i32 = 145;
-const IDC_DETECT_KEY: i32 = 146;
-const IDC_DETECT_KEY2: i32 = 188;
-/// キャプチャキーとプレビューキーの競合をモーダル表示せず案内する赤字ラベル。
-const IDC_KEY_CONFLICT: i32 = 189;
-const IDC_TEXT_CAPTURE_KEY: i32 = 190;
-const IDC_INSTANT_TEXT: i32 = 191;
-const IDC_INSTANT_IMAGE: i32 = 192;
-const TEXT_CAPTURE_KEYS: [&str; 8] = [
-    "F8", "F9", "F10", "RCtrl", "LCtrl", "RShift", "RAlt", "なし",
-];
 const IDC_PREVIEW_DETECT_MODE: i32 = 147;
 const IDC_PIN_HOLD: i32 = 151;
 /// プロンプト編集ウィンドウを開くボタン (SPECv0.4.7 §6.1)
@@ -127,6 +116,7 @@ const IDC_SEND_FULL_SCREENSHOT_TO_LLM: i32 = 186;
 
 /// エディットコントロールの通知コード (windows クレートに定義がないもの)
 const EN_KILLFOCUS: u32 = 0x0200;
+const EN_CHANGE: u32 = 0x0300;
 const BN_CLICKED: u32 = 0;
 const CBN_KILLFOCUS: u32 = 4;
 
@@ -162,10 +152,6 @@ const GITHUB_REPO_URL: &str =
 const GITHUB_RELEASES_PAGE_URL: &str =
     "https://github.com/KotorinChunChun/FocusTranslator/releases";
 
-const KEY_OPTIONS: [&str; 14] = [
-    "なし", "Ctrl", "LCtrl", "RCtrl", "Shift", "LShift", "RShift", "Alt", "LAlt", "RAlt", "Win",
-    "LWin", "RWin", "F8",
-];
 const OCR_KEYS: [&str; 4] = ["oneocr", "win", "paddle", "llm"];
 const OCR_DISP: [&str; 4] = [
     "OneOCR (oneocr.dll)",
@@ -204,7 +190,6 @@ pub fn open(instance: HINSTANCE, _main: HWND) {
     if is_open() {
         unsafe {
             let h = hwnd();
-            populate_key_combos(h, &Config::load());
             let _ = ShowWindow(h, SW_RESTORE);
             let _ = SetForegroundWindow(h);
         }
@@ -267,6 +252,7 @@ pub fn open(instance: HINSTANCE, _main: HWND) {
             WND.with(|w| *w.borrow_mut() = h.0 as isize);
             build_controls(h, instance);
             populate(h);
+            operation_keys::select_page(h);
             let _ = ShowWindow(h, SW_SHOW);
             let _ = SetForegroundWindow(h);
         }
@@ -284,23 +270,16 @@ const GTOP: i32 = 22; // グループ枠タイトル分のオフセット
 const LAYOUT_COL_X: [i32; 3] = [PAD, PAD * 2 + COL_W, PAD * 3 + COL_W * 2];
 const GROUP_GAP: i32 = 8; // 同列内でグループを縦に並べる際の間隔
 
-const GROUP1_Y: i32 = 8;
-// グループ5(LLMプロファイル設定)と高さを揃え、3列とも上段グループの下端・下段グループの
-// 開始Y座標が一致するようにする(SPECv0.5.5: 実際の内容はグループ1・3の方が短いため、
-// その分の余白は下側に残る。列を跨いだ見た目の統一を優先した実機フィードバックによる)。
-const GROUP1_H: i32 = GROUP5_H;
-const GROUP3_Y: i32 = GROUP1_Y;
-const GROUP3_H: i32 = GROUP1_H; // グループ1と下端を揃える
-
-const GROUP2_Y: i32 = GROUP1_Y + GROUP1_H + GROUP_GAP;
-const GROUP2_H: i32 = GROUP6_H; // グループ6と高さを揃える(下端も3列とも一致する)
-const GROUP4_Y: i32 = GROUP3_Y + GROUP3_H + GROUP_GAP;
-const GROUP4_H: i32 = GROUP2_H; // グループ2と下端を揃える
-
-const GROUP5_Y: i32 = 8;
-const GROUP5_H: i32 = 302; // 左列のショートカット設定を含む上段の共通高さ
+const GROUP2_Y: i32 = operation_keys::PAGE_TOP;
+const GROUP2_H: i32 = GROUP6_H;
+const GROUP3_Y: i32 = operation_keys::PAGE_TOP;
+const GROUP3_H: i32 = GROUP5_H;
+const GROUP4_Y: i32 = GROUP6_Y;
+const GROUP4_H: i32 = GROUP6_H;
+const GROUP5_Y: i32 = operation_keys::PAGE_TOP;
+const GROUP5_H: i32 = 272;
 const GROUP6_Y: i32 = GROUP5_Y + GROUP5_H + GROUP_GAP;
-const GROUP6_H: i32 = 296; // 9行 (最終行はチェックボックス) + 下余白14 (SPECv0.5.5で削除ボタン行を追加)
+const GROUP6_H: i32 = 296;
 
 /// 全列の下端のうち最も低い位置 (この直下に閉じるボタン行を置く)
 const LAYOUT_CONTENT_BOTTOM: i32 = {
@@ -341,62 +320,45 @@ fn build_controls(h: HWND, inst: HINSTANCE) {
     let inner = |cx: i32| cx + 12; // グループ内の左端
     let key_w = 160;
 
-    // ---- 左列 グループ1: 操作 ----
-    {
-        let gx = col_x[0];
-        let lx = inner(gx);
-        let cx = gx + 152;
-        group(h, inst, "1. 操作", gx, GROUP1_Y, COL_W, GROUP1_H);
-        let mut y = GROUP1_Y + GTOP;
-        label(h, inst, "キャプチャキー", lx, y + 2, 130);
-        combo(h, inst, cx, y, 70, IDC_HOLDKEY);
-        combo(h, inst, cx + 78, y, 70, IDC_HOLDKEY2);
-        checkbox(h, inst, "領域表示", cx + 156, y + 2, 88, IDC_DETECT_MODE);
-        y += STEP;
-        label(h, inst, "プレビューキー", lx, y + 2, 130);
-        combo(h, inst, cx, y, 70, IDC_DETECT_KEY);
-        combo(h, inst, cx + 78, y, 70, IDC_DETECT_KEY2);
-        checkbox(
-            h,
-            inst,
-            "領域表示",
-            cx + 156,
-            y + 2,
-            88,
-            IDC_PREVIEW_DETECT_MODE,
-        );
-        y += STEP;
-        label(h, inst, "テキストキャプチャキー", lx, y + 2, 140);
-        combo(h, inst, cx, y, 90, IDC_TEXT_CAPTURE_KEY);
-        y += STEP;
-        label(h, inst, "文字コピーのキー", lx, y + 2, 140);
-        edit(h, inst, cx, y, 228, IDC_INSTANT_TEXT);
-        y += STEP;
-        label(h, inst, "画像コピーのキー", lx, y + 2, 140);
-        edit(h, inst, cx, y, 228, IDC_INSTANT_IMAGE);
-        y += STEP;
-        ctl(
-            h,
-            inst,
-            w!("STATIC"),
-            "",
-            WINDOW_STYLE(0),
-            lx,
-            y + 2,
-            COL_W - 24,
-            20,
-            IDC_KEY_CONFLICT,
-        );
-        y += STEP;
-        label(h, inst, "範囲指定ホットキー", lx, y + 2, 130);
-        edit(h, inst, cx, y, 160, IDC_HOTKEY);
-        y += STEP;
-        label(h, inst, "監視周期 (ms)", lx, y + 2, 130);
-        edit(h, inst, cx, y, 60, IDC_POLL);
-        y += STEP;
-        label(h, inst, "ピン留め長押し時間 (秒)", lx, y + 2, 130);
-        edit(h, inst, cx, y, 60, IDC_PIN_HOLD);
-    }
+    operation_keys::tabs(h, inst, LAYOUT_CLIENT_W);
+    operation_keys::build(h, inst);
+    let lx = 22;
+    let cx = lx + 200;
+    let y = operation_keys::PAGE_TOP + 253;
+    checkbox(h, inst, "翻訳時に領域を表示", lx, y, 220, IDC_DETECT_MODE);
+    checkbox(
+        h,
+        inst,
+        "プレビュー時に領域を表示",
+        lx,
+        y + STEP,
+        238,
+        IDC_PREVIEW_DETECT_MODE,
+    );
+    label(h, inst, "監視周期 (ms)", lx, y + STEP * 2 + 2, 160);
+    edit(h, inst, cx, y + STEP * 2, 72, IDC_POLL);
+    label(
+        h,
+        inst,
+        "ピン留め長押し時間 (秒)",
+        lx,
+        y + STEP * 3 + 2,
+        174,
+    );
+    edit(h, inst, cx, y + STEP * 3, 72, IDC_PIN_HOLD);
+    ctl(
+        h,
+        inst,
+        w!("STATIC"),
+        "",
+        WINDOW_STYLE(0),
+        lx,
+        y + STEP * 4 + 2,
+        950,
+        24,
+        operation_keys::STATUS,
+    );
+    let operation_controls = operation_keys::children(h);
 
     // ---- 左列 グループ2: システム設定 (旧 5. その他の設定) ----
     {
@@ -892,9 +854,31 @@ fn build_controls(h: HWND, inst: HINSTANCE) {
         );
     }
 
-    // ---- 下部ボタン領域 (右下; SPECv0.4 §5.2)
-    // 設定は変更時に即座に保存されるため【閉じる】のみ (SPECv0.4.7 改)
+    let remaining_controls = operation_keys::children(h)
+        .into_iter()
+        .filter(|child| !operation_controls.contains(child))
+        .collect();
+    operation_keys::register_pages(h, operation_controls, remaining_controls);
+
     let right = col_x[2] + COL_W;
+    button(
+        h,
+        inst,
+        "初期値に戻す",
+        right - 338,
+        LAYOUT_BTN_Y,
+        126,
+        operation_keys::RESET,
+    );
+    button(
+        h,
+        inst,
+        "適用",
+        right - 194,
+        LAYOUT_BTN_Y,
+        90,
+        operation_keys::APPLY,
+    );
     button(h, inst, "閉じる", right - 86, LAYOUT_BTN_Y, 80, IDC_CLOSE);
 
     // ---- 左下欄外: バージョン情報 (SPECv0.5.2追補。開発者名を併記: SPECv0.5.4 §17) ----
@@ -965,103 +949,9 @@ fn apply_boss_guard(h: HWND, enabled: bool) {
     set_ctl_text(h, IDC_VERSION_INFO, &version_info_text(enabled));
 }
 
-fn second_key_options(first: &str) -> Vec<&'static str> {
-    KEY_OPTIONS
-        .iter()
-        .copied()
-        // 「なし」は常に残す。左が無印修飾キーなら、右から同系統の無印・L・Rを除外する。
-        .filter(|candidate| !second_key_excluded(first, candidate))
-        .collect()
-}
-
-fn second_key_excluded(first: &str, candidate: &str) -> bool {
-    if candidate == "なし" || first == "なし" {
-        return false;
-    }
-    match first {
-        "Ctrl" => matches!(candidate, "Ctrl" | "LCtrl" | "RCtrl"),
-        "Shift" => matches!(candidate, "Shift" | "LShift" | "RShift"),
-        "Alt" => matches!(candidate, "Alt" | "LAlt" | "RAlt"),
-        "Win" => matches!(candidate, "Win" | "LWin" | "RWin"),
-        _ => candidate == first,
-    }
-}
-
-fn normalized_second_key<'a>(first: &str, second: &'a str) -> &'a str {
-    if second_key_excluded(first, second) {
-        "なし"
-    } else {
-        second
-    }
-}
-
-fn populate_key_pair(h: HWND, first_id: i32, second_id: i32, first: &str, second: &str) {
-    let first = if KEY_OPTIONS.contains(&first) {
-        first
-    } else {
-        "なし"
-    };
-    let second = normalized_second_key(first, second);
-    let second_options = second_key_options(first);
-
-    combo_reset(h, first_id);
-    combo_fill(
-        h,
-        first_id,
-        &KEY_OPTIONS,
-        KEY_OPTIONS
-            .iter()
-            .position(|candidate| *candidate == first)
-            .unwrap_or(0),
-    );
-    combo_reset(h, second_id);
-    combo_fill(
-        h,
-        second_id,
-        &second_options,
-        second_options
-            .iter()
-            .position(|candidate| *candidate == second)
-            .unwrap_or(0),
-    );
-}
-
-fn selected_key(h: HWND, id: i32) -> String {
-    let cb = get_dlg_item(h, id);
-    let selected = combo_get_item_text(cb, combo_sel(h, id));
-    if KEY_OPTIONS.contains(&selected.as_str()) {
-        selected
-    } else {
-        "なし".to_string()
-    }
-}
-
-fn populate_key_combos(h: HWND, cfg: &Config) {
-    // 設定画面を再利用した場合も候補を入れ直し、第2欄から第1欄の実キーを除外する。
-    populate_key_pair(h, IDC_HOLDKEY, IDC_HOLDKEY2, &cfg.hold_key, &cfg.hold_key2);
-    populate_key_pair(
-        h,
-        IDC_DETECT_KEY,
-        IDC_DETECT_KEY2,
-        &cfg.detect_key,
-        &cfg.detect_key2,
-    );
-    update_key_conflict_label(h);
-}
-
 fn populate(h: HWND) {
     let cfg = Config::load();
-    let text_key_index = TEXT_CAPTURE_KEYS
-        .iter()
-        .position(|key| *key == cfg.text_capture_key)
-        .unwrap_or(TEXT_CAPTURE_KEYS.len() - 1);
-    combo_fill(h, IDC_TEXT_CAPTURE_KEY, &TEXT_CAPTURE_KEYS, text_key_index);
-    set_ctl_text(h, IDC_INSTANT_TEXT, &cfg.instant_text_shortcut);
-    set_ctl_text(h, IDC_INSTANT_IMAGE, &cfg.instant_image_shortcut);
-    set_ctl_text(h, IDC_HOTKEY, &cfg.region_hotkey);
-    populate_key_combos(h, &cfg);
-    set_ctl_text(h, IDC_POLL, &cfg.poll_ms.to_string());
-    set_ctl_text(h, IDC_PIN_HOLD, &cfg.pin_hold_seconds.to_string());
+    populate_operation(h, &cfg);
     combo_fill(
         h,
         IDC_OCR,
@@ -1139,8 +1029,6 @@ fn populate(h: HWND) {
         IDC_SEND_FULL_SCREENSHOT_TO_LLM,
         cfg.send_full_screenshot_to_llm,
     );
-    check_set(h, IDC_DETECT_MODE, cfg.detect_enabled);
-    check_set(h, IDC_PREVIEW_DETECT_MODE, cfg.preview_detect_enabled);
     combo_fill(
         h,
         IDC_OVERLAY_THEME,
@@ -2253,32 +2141,6 @@ fn open_url(h: HWND, url: &str) {
 
 fn save(h: HWND, ask_consent: bool) {
     let mut cfg = Config::load();
-    cfg.text_capture_key = selected_text_capture_key(h).into();
-    cfg.hold_key = selected_key(h, IDC_HOLDKEY);
-    cfg.hold_key2 = selected_key(h, IDC_HOLDKEY2);
-    cfg.poll_ms = get_ctl_text(h, IDC_POLL)
-        .trim()
-        .parse()
-        .unwrap_or(100)
-        .clamp(20, 1000);
-    cfg.pin_hold_seconds = get_ctl_text(h, IDC_PIN_HOLD).trim().parse().unwrap_or(3);
-    let hk = get_ctl_text(h, IDC_HOTKEY);
-    let region = crate::config::parse_hotkey(&hk);
-    let text = get_ctl_text(h, IDC_INSTANT_TEXT);
-    let image = get_ctl_text(h, IDC_INSTANT_IMAGE);
-    if crate::copy_shortcuts::Shortcuts::parse(
-        &text,
-        &image,
-        region.unwrap_or_else(|| cfg.region_hotkey_parsed()),
-    )
-    .is_ok()
-    {
-        cfg.instant_text_shortcut = text.trim().into();
-        cfg.instant_image_shortcut = image.trim().into();
-        if region.is_some() {
-            cfg.region_hotkey = hk.trim().into();
-        }
-    }
     cfg.default_ocr = OCR_KEYS[combo_sel(h, IDC_OCR).min(OCR_KEYS.len() - 1)].to_string();
     cfg.default_translator = TR_KEYS[combo_sel(h, IDC_TR).min(TR_KEYS.len() - 1)].to_string();
     cfg.source_lang = LANGS[combo_sel(h, IDC_SRCLANG).min(LANGS.len() - 1)].to_string();
@@ -2303,10 +2165,6 @@ fn save(h: HWND, ask_consent: bool) {
     cfg.log_enabled = check_get(h, IDC_LOG_ENABLED);
     cfg.debug_mode = check_get(h, IDC_DEBUG_MODE);
     cfg.send_full_screenshot_to_llm = check_get(h, IDC_SEND_FULL_SCREENSHOT_TO_LLM);
-    cfg.detect_enabled = check_get(h, IDC_DETECT_MODE);
-    cfg.detect_key = selected_key(h, IDC_DETECT_KEY);
-    cfg.detect_key2 = selected_key(h, IDC_DETECT_KEY2);
-    cfg.preview_detect_enabled = check_get(h, IDC_PREVIEW_DETECT_MODE);
     cfg.overlay_theme =
         THEME_KEYS[combo_sel(h, IDC_OVERLAY_THEME).min(THEME_KEYS.len() - 1)].to_string();
     cfg.log_max_records = get_ctl_text(h, IDC_LOG_MAX)
@@ -2368,73 +2226,56 @@ fn confirm_default_consents(h: HWND, cfg: &mut Config) {
     }
 }
 
-fn current_key_conditions(h: HWND) -> (String, String, String, String) {
-    (
-        selected_key(h, IDC_HOLDKEY),
-        selected_key(h, IDC_HOLDKEY2),
-        selected_key(h, IDC_DETECT_KEY),
-        selected_key(h, IDC_DETECT_KEY2),
-    )
+fn populate_operation(h: HWND, cfg: &Config) {
+    operation_keys::populate(h, Bindings::from_config(cfg));
+    check_set(h, IDC_DETECT_MODE, cfg.detect_enabled);
+    check_set(h, IDC_PREVIEW_DETECT_MODE, cfg.preview_detect_enabled);
+    set_ctl_text(h, IDC_POLL, &cfg.poll_ms.to_string());
+    set_ctl_text(h, IDC_PIN_HOLD, &cfg.pin_hold_seconds.to_string());
+    operation_keys::status(h, "", false);
 }
 
-fn selected_text_capture_key(h: HWND) -> &'static str {
-    TEXT_CAPTURE_KEYS
-        .get(combo_sel(h, IDC_TEXT_CAPTURE_KEY))
-        .copied()
-        .unwrap_or("なし")
-}
-
-fn update_key_conflict_label(h: HWND) {
-    let (hold_first, hold_second, preview_first, preview_second) = current_key_conditions(h);
-    let region = crate::config::parse_hotkey(&get_ctl_text(h, IDC_HOTKEY))
-        .unwrap_or_else(|| Config::load().region_hotkey_parsed());
-    let shortcuts = crate::copy_shortcuts::Shortcuts::parse(
-        &get_ctl_text(h, IDC_INSTANT_TEXT),
-        &get_ctl_text(h, IDC_INSTANT_IMAGE),
-        region,
-    );
-    let message = if let Err(message) = shortcuts {
-        message
-    } else if Config::key_conditions_conflict(
-        &hold_first,
-        &hold_second,
-        &preview_first,
-        &preview_second,
-    ) {
-        "キーが重複しています（設定は保存されます）"
-    } else if Config::text_capture_conflicts(
-        selected_text_capture_key(h),
-        (&hold_first, &hold_second),
-        (&preview_first, &preview_second),
-    ) {
-        "キーが重複しています（テキストキャプチャは無効）"
-    } else {
-        ""
-    };
-    set_ctl_text(h, IDC_KEY_CONFLICT, message);
-}
-
-fn handle_key_combo_change(h: HWND, changed_id: i32) {
-    let pair = match changed_id {
-        IDC_HOLDKEY | IDC_HOLDKEY2 => (IDC_HOLDKEY, IDC_HOLDKEY2),
-        IDC_DETECT_KEY | IDC_DETECT_KEY2 => (IDC_DETECT_KEY, IDC_DETECT_KEY2),
-        _ => return,
-    };
-    if changed_id == pair.0 {
-        let first = selected_key(h, pair.0);
-        let second = selected_key(h, pair.1);
-        let second = normalized_second_key(&first, &second).to_string();
-        populate_key_pair(h, pair.0, pair.1, &first, &second);
+fn apply_operation(h: HWND) -> Result<(), String> {
+    let bindings = operation_keys::read(h)?;
+    if !crate::management::passive() && !crate::text_capture::shortcuts_available() {
+        return Err("ショートカットの入力を開始できません。アプリを再起動してください。".into());
     }
-    auto_save(h, false);
-    update_key_conflict_label(h);
+    let poll: u32 = get_ctl_text(h, IDC_POLL)
+        .trim()
+        .parse()
+        .map_err(|_| "監視周期を20〜1000の整数で入力してください。")?;
+    if !(20..=1000).contains(&poll) {
+        return Err("監視周期を20〜1000の整数で入力してください。".into());
+    }
+    let pin = get_ctl_text(h, IDC_PIN_HOLD)
+        .trim()
+        .parse()
+        .map_err(|_| "ピン留め長押し時間を0以上の整数で入力してください。")?;
+    let mut cfg = Config::load();
+    cfg.shortcut_bindings = Some(bindings);
+    cfg.poll_ms = poll;
+    cfg.pin_hold_seconds = pin;
+    cfg.detect_enabled = check_get(h, IDC_DETECT_MODE);
+    cfg.preview_detect_enabled = check_get(h, IDC_PREVIEW_DETECT_MODE);
+    cfg.try_save()
+        .map_err(|error| format!("操作設定を保存できませんでした。{error}"))?;
+    operation_keys::populate(h, bindings);
+    unsafe {
+        let _ = PostMessageW(
+            Some(crate::app_state::main_hwnd()),
+            crate::app_state::WM_APP_CFG,
+            WPARAM(0),
+            LPARAM(0),
+        );
+    }
+    Ok(())
 }
 
 unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match msg {
         WM_CTLCOLORSTATIC => {
-            let conflict = get_dlg_item(h, IDC_KEY_CONFLICT);
-            if lparam.0 == conflict.0 as isize {
+            let status = get_dlg_item(h, operation_keys::STATUS);
+            if lparam.0 == status.0 as isize && operation_keys::status_is_error() {
                 let hdc = HDC(wparam.0 as *mut _);
                 unsafe {
                     SetTextColor(hdc, COLORREF(0x0000_00FF));
@@ -2445,24 +2286,36 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             }
             unsafe { DefWindowProcW(h, msg, wparam, lparam) }
         }
+        windows::Win32::UI::WindowsAndMessaging::WM_NOTIFY
+            if operation_keys::tab_changed(lparam) =>
+        {
+            operation_keys::select_page(h);
+            LRESULT(0)
+        }
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
+            if operation_keys::command(h, id, notif) {
+                return LRESULT(0);
+            }
             // 設定の即時保存 (SPECv0.4.7 改): コンボは選択変更時、チェックボックスは
             // クリック時、エディットはフォーカス喪失時に自動保存する。
             // プロファイル編集欄 (名前/種別/URL/キー/モデル) も選択中の行へ同様に自動保存する
             // (SPECv0.5.5: [commit_profile_edit] 参照。保存ボタン押し忘れ対策)。
             match id {
-                IDC_TEXT_CAPTURE_KEY
-                    if notif == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE =>
-                {
-                    auto_save(h, false);
-                    update_key_conflict_label(h);
+                operation_keys::APPLY if notif == BN_CLICKED => match apply_operation(h) {
+                    Ok(()) => operation_keys::status(h, "適用しました", false),
+                    Err(error) => operation_keys::status(h, &error, true),
+                },
+                operation_keys::RESET if notif == BN_CLICKED => {
+                    populate_operation(h, &Config::default());
+                    operation_keys::status(h, "未適用", false);
                 }
-                IDC_HOLDKEY | IDC_HOLDKEY2 | IDC_DETECT_KEY | IDC_DETECT_KEY2
-                    if notif == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE =>
-                {
-                    handle_key_combo_change(h, id);
+                IDC_DETECT_MODE | IDC_PREVIEW_DETECT_MODE if notif == BN_CLICKED => {
+                    operation_keys::status(h, "未適用", false);
+                }
+                IDC_POLL | IDC_PIN_HOLD if notif == EN_CHANGE => {
+                    operation_keys::status(h, "未適用", false);
                 }
                 IDC_SRCLANG | IDC_LANG | IDC_OVERLAY_THEME
                     if notif == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE =>
@@ -2482,8 +2335,6 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                 | IDC_LOG_ENABLED
                 | IDC_DEBUG_MODE
                 | IDC_SEND_FULL_SCREENSHOT_TO_LLM
-                | IDC_DETECT_MODE
-                | IDC_PREVIEW_DETECT_MODE
                 | IDC_LLAMA_AUTOSTART
                     if notif == BN_CLICKED =>
                 {
@@ -2492,13 +2343,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                         apply_boss_guard(h, check_get(h, IDC_BOSS_GUARD));
                     }
                 }
-                IDC_INSTANT_TEXT | IDC_INSTANT_IMAGE | IDC_HOTKEY if notif == EN_KILLFOCUS => {
-                    auto_save(h, false);
-                    update_key_conflict_label(h);
-                }
-                IDC_POLL | IDC_PIN_HOLD | IDC_DEEPL | IDC_GOOGLE | IDC_LOG_MAX
-                    if notif == EN_KILLFOCUS =>
-                {
+                IDC_DEEPL | IDC_GOOGLE | IDC_LOG_MAX if notif == EN_KILLFOCUS => {
                     auto_save(h, false);
                 }
                 IDC_LLAMA_MODEL_PATH | IDC_LLAMA_MMPROJ_PATH if notif == EN_KILLFOCUS => {
@@ -3015,54 +2860,11 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
             LRESULT(0)
         }
         WM_DESTROY => {
+            operation_keys::clear();
             WND.with(|w| *w.borrow_mut() = 0);
             CLOSING.with(|f| *f.borrow_mut() = false);
             LRESULT(0)
         }
         _ => unsafe { DefWindowProcW(h, msg, wparam, lparam) },
-    }
-}
-
-#[cfg(test)]
-mod key_combo_tests {
-    use super::{normalized_second_key, second_key_options};
-
-    #[test]
-    fn 第2欄は第1欄の実キーだけを候補から除外する() {
-        let options = second_key_options("LCtrl");
-        assert!(options.contains(&"なし"));
-        assert!(!options.contains(&"LCtrl"));
-        assert!(options.contains(&"Ctrl"));
-        assert!(options.contains(&"RCtrl"));
-    }
-
-    #[test]
-    fn 左が無印修飾キーなら右から同系統の左右候補も除外する() {
-        for (first, excluded) in [
-            ("Ctrl", ["Ctrl", "LCtrl", "RCtrl"]),
-            ("Shift", ["Shift", "LShift", "RShift"]),
-            ("Alt", ["Alt", "LAlt", "RAlt"]),
-            ("Win", ["Win", "LWin", "RWin"]),
-        ] {
-            let options = second_key_options(first);
-            assert!(options.contains(&"なし"));
-            assert!(excluded.iter().all(|key| !options.contains(key)));
-        }
-    }
-
-    #[test]
-    fn 第1欄がなしなら第2欄にもなしを残す() {
-        let options = second_key_options("なし");
-        assert!(options.contains(&"なし"));
-        assert_eq!(options.len(), 14);
-    }
-
-    #[test]
-    fn 第1欄を第2欄と同じ実キーへ変えると第2欄をなしへ戻す() {
-        assert_eq!(normalized_second_key("Shift", "Shift"), "なし");
-        assert_eq!(normalized_second_key("Shift", "LShift"), "なし");
-        assert_eq!(normalized_second_key("Shift", "RShift"), "なし");
-        assert_eq!(normalized_second_key("LShift", "RShift"), "RShift");
-        assert_eq!(normalized_second_key("なし", "なし"), "なし");
     }
 }

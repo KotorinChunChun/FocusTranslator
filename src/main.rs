@@ -39,6 +39,7 @@ mod paddle_ocr;
 mod prompt_edit;
 mod region;
 mod settings;
+mod settings_keys;
 #[cfg(test)]
 mod test_util;
 mod text_capture;
@@ -58,13 +59,11 @@ use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
-use windows::Win32::UI::Input::KeyboardAndMouse::{HOT_KEY_MODIFIERS, RegisterHotKey};
+
 use windows::Win32::UI::WindowsAndMessaging::{
-    CW_USEDEFAULT, CreateWindowExW, DispatchMessageW, GetMessageW, IsDialogMessageW,
-    MB_ICONWARNING, MB_OK, MSG, MessageBoxW, RegisterClassW, SetTimer, TranslateMessage, WNDCLASSW,
-    WS_OVERLAPPED,
+    CW_USEDEFAULT, CreateWindowExW, DispatchMessageW, GetMessageW, IsDialogMessageW, MSG,
+    MessageBoxW, RegisterClassW, SetTimer, TranslateMessage, WNDCLASSW, WS_OVERLAPPED,
 };
-use windows::core::w;
 
 fn main() {
     // アンインストール時のクリーンアップ (SPECv0.5.4 §19)。インストーラの [UninstallRun] から
@@ -190,33 +189,7 @@ fn main() {
     let overlay = overlay::create(instance, cfg.boss_guard);
     tray::add_icon(main);
 
-    // 範囲指定ホットキー (SPEC §11: 衝突時は通知)
-    let (mods, vk) = cfg.region_hotkey_parsed();
     unsafe {
-        if !passive
-            && RegisterHotKey(
-                Some(main),
-                app_state::HOTKEY_REGION,
-                HOT_KEY_MODIFIERS(mods | app_state::MOD_NOREPEAT_VALUE),
-                vk,
-            )
-            .is_err()
-        {
-            if hidden {
-                util::app_log(
-                    "範囲指定ホットキーを登録できませんでした。既存の割り当てを確認してください。",
-                );
-            } else {
-                MessageBoxW(
-                    Some(main),
-                    w!(
-                        "範囲指定ホットキーを登録できませんでした。他のアプリと衝突しています。設定画面で変更してください。"
-                    ),
-                    util::display_name_pcwstr(),
-                    MB_OK | MB_ICONWARNING,
-                );
-            }
-        }
         SetTimer(Some(main), app_state::TIMER_POLL, cfg.poll_ms, None);
     }
 

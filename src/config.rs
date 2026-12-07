@@ -241,6 +241,7 @@ pub struct Config {
     pub text_capture_key: String,
     pub instant_text_shortcut: String,
     pub instant_image_shortcut: String,
+    pub shortcut_bindings: Option<crate::copy_shortcuts::Bindings>,
     /// GetAsyncKeyState の監視周期 (ms)
     pub poll_ms: u32,
     /// ホールドピン留めまでの秒数 (既定: 3秒)
@@ -518,6 +519,7 @@ impl Default for Config {
             text_capture_key: "F8".into(),
             instant_text_shortcut: crate::copy_shortcuts::DEFAULT_TEXT.into(),
             instant_image_shortcut: crate::copy_shortcuts::DEFAULT_IMAGE.into(),
+            shortcut_bindings: None,
             poll_ms: 100,
             pin_hold_seconds: 3,
             region_hotkey: "Ctrl+Alt+Shift+T".into(),
@@ -742,21 +744,38 @@ impl Config {
     }
 
     pub fn save(&self) {
-        if let Ok(s) = serde_json::to_string_pretty(self) {
-            let path = Self::path();
-            if self
-                .api_profiles
-                .iter()
-                .any(|profile| profile.api_type.is_cli())
-                && let Err(error) = backup_config_before_cli(&path)
-            {
-                util::app_log(&format!(
-                    "CLI移行前の設定を退避できないため設定を保存できません: {error}"
-                ));
-                return;
-            }
-            let _ = std::fs::write(path, s);
+        if let Err(error) = self.try_save() {
+            util::app_log(&format!("設定を保存できませんでした: {error}"));
         }
+    }
+
+    pub fn try_save(&self) -> std::io::Result<()> {
+        use std::io::Write;
+        let data = serde_json::to_string_pretty(self).map_err(std::io::Error::other)?;
+        let path = Self::path();
+        if self
+            .api_profiles
+            .iter()
+            .any(|profile| profile.api_type.is_cli())
+        {
+            backup_config_before_cli(&path)?;
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temporary = path.with_extension(format!("{}.{}.tmp", std::process::id(), stamp));
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temporary)?;
+        let prepared = file.write_all(data.as_bytes());
+        drop(file);
+        let saved = prepared.and_then(|_| std::fs::rename(&temporary, &path));
+        if saved.is_err() {
+            let _ = std::fs::remove_file(temporary);
+        }
+        saved
     }
 
     pub fn deepl_key(&self) -> String {
@@ -820,6 +839,7 @@ impl Config {
 
     /// 2つのキー欄から作られる条件が現在押されているかを返す。
     /// 2欄とも有効な場合は、同じ物理キーを両方の条件へ使い回さない。
+    #[cfg(test)]
     pub fn key_condition_down(
         first: &str,
         second: &str,

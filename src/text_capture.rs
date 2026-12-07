@@ -3,13 +3,13 @@
 use crate::{
     config::Config,
     copy_recognition::{self, Target},
-    copy_shortcuts::{Keyboard, Kind, Shortcuts},
+    copy_shortcuts::{Action, Bindings, Keyboard, Kind},
     detect,
 };
 use std::{
     cell::RefCell,
     sync::{
-        atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering},
+        atomic::{AtomicBool, AtomicIsize, Ordering},
         mpsc,
     },
     time::{Duration, Instant},
@@ -22,10 +22,9 @@ use windows::Win32::{
 pub const WM_KEY: u32 = WM_APP + 60;
 pub const WM_MOUSE: u32 = WM_APP + 61;
 pub const WM_INSTANT_COPY: u32 = WM_APP + 62;
+pub const WM_REGION_SHORTCUT: u32 = WM_APP + 63;
 const TIMER: usize = 60;
 static MAIN: AtomicIsize = AtomicIsize::new(0);
-static KEY: AtomicI32 = AtomicI32::new(0);
-static HELD: AtomicI32 = AtomicI32::new(0);
 static ACTIVE: AtomicBool = AtomicBool::new(false);
 static LEFT_DOWN: AtomicBool = AtomicBool::new(false);
 static ESC_DOWN: AtomicBool = AtomicBool::new(false);
@@ -130,15 +129,7 @@ thread_local! {
 
 pub fn configure(cfg: &Config, instance: HINSTANCE, main: HWND) {
     cancel();
-    COPY_KEYS.with(|keys| {
-        keys.borrow_mut().shortcuts = Shortcuts::parse(
-            &cfg.instant_text_shortcut,
-            &cfg.instant_image_shortcut,
-            cfg.region_hotkey_parsed(),
-        )
-        .unwrap_or_default();
-    });
-    KEY.store(cfg.text_capture_vk(), Ordering::Release);
+    COPY_KEYS.with(|keys| keys.borrow_mut().configure(Bindings::from_config(cfg)));
     MAIN.store(main.0 as isize, Ordering::Release);
     STATE.with(|state| {
         if state.borrow().is_some() {
@@ -220,8 +211,7 @@ pub fn configure(cfg: &Config, instance: HINSTANCE, main: HWND) {
                         let _ = UnhookWindowsHookEx(h);
                     }
                 }
-                KEY.store(0, Ordering::Release);
-                crate::util::app_log("テキストキャプチャの入力フックを登録できませんでした。");
+                crate::util::app_log("ショートカットの入力フックを登録できませんでした。");
             }
         }
     });
@@ -230,57 +220,35 @@ pub fn configure(cfg: &Config, instance: HINSTANCE, main: HWND) {
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let vk = event.vkCode as i32;
+        let vk = event.vkCode as u16;
         let up = event.flags.contains(LLKHF_UP);
-        let enabled = !crate::settings::is_open() && !crate::region::is_open();
-        let (consumed, shortcut) =
-            COPY_KEYS.with(|keys| keys.borrow_mut().event(vk as usize, up, enabled));
-        if let Some(kind) = shortcut
-            && let Some(point) = cursor()
-        {
-            let request = Box::new(InstantCopy {
-                kind,
-                point,
-                clipboard_sequence: clipboard_sequence(),
-            });
-            let request = Box::into_raw(request);
-            if unsafe {
-                PostMessageW(
+        let allow_copy = !crate::settings::is_open() && !crate::region::is_open();
+        let outcome = COPY_KEYS.with(|keys| keys.borrow_mut().event(vk, up, allow_copy));
+        match outcome.trigger {
+            Some(Action::CopyText) => post_copy(Kind::Text),
+            Some(Action::CopyImage) => post_copy(Kind::Image),
+            Some(Action::Region) => unsafe {
+                let _ = PostMessageW(
                     Some(HWND(MAIN.load(Ordering::Acquire) as *mut _)),
-                    WM_INSTANT_COPY,
+                    WM_REGION_SHORTCUT,
                     WPARAM(0),
-                    LPARAM(request as isize),
-                )
-            }
-            .is_err()
-            {
-                unsafe {
-                    drop(Box::from_raw(request));
-                }
-            }
+                    LPARAM(0),
+                );
+            },
+            _ => {}
         }
-        if consumed {
-            return LRESULT(1);
-        }
-        if vk == KEY.load(Ordering::Acquire) && vk != 0
-            || vk == HELD.load(Ordering::Acquire) && vk != 0
-        {
-            if up {
-                if HELD.swap(0, Ordering::AcqRel) != 0 {
-                    ACTIVE.store(false, Ordering::Release);
-                    post_key(0);
-                }
-            } else if HELD
-                .compare_exchange(0, vk, Ordering::AcqRel, Ordering::Relaxed)
-                .is_ok()
-            {
+        if let Some(held) = outcome.text_capture {
+            if held {
                 ACTIVE.store(true, Ordering::Release);
                 post_key(1);
+            } else if ACTIVE.swap(false, Ordering::AcqRel) {
+                post_key(0);
             }
+        }
+        if outcome.swallow {
             return LRESULT(1);
         }
-        if vk == VK_ESCAPE.0 as i32
-            && (ACTIVE.load(Ordering::Acquire) || ESC_DOWN.load(Ordering::Acquire))
+        if vk == VK_ESCAPE.0 && (ACTIVE.load(Ordering::Acquire) || ESC_DOWN.load(Ordering::Acquire))
         {
             ESC_DOWN.store(!up, Ordering::Release);
             if !up {
@@ -292,6 +260,29 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
     }
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
+fn post_copy(kind: Kind) {
+    let Some(point) = cursor() else { return };
+    let request = Box::into_raw(Box::new(InstantCopy {
+        kind,
+        point,
+        clipboard_sequence: clipboard_sequence(),
+    }));
+    if unsafe {
+        PostMessageW(
+            Some(HWND(MAIN.load(Ordering::Acquire) as *mut _)),
+            WM_INSTANT_COPY,
+            WPARAM(0),
+            LPARAM(request as isize),
+        )
+    }
+    .is_err()
+    {
+        unsafe {
+            drop(Box::from_raw(request));
+        }
+    }
+}
+
 fn post_key(kind: usize) {
     unsafe {
         let _ = PostMessageW(
@@ -339,6 +330,27 @@ fn cursor() -> Option<POINT> {
         GetCursorPos(&mut p).ok()?;
     }
     Some(p)
+}
+
+pub fn shortcuts_available() -> bool {
+    STATE.with(|state| state.borrow().is_some())
+}
+
+pub fn hold_is_down(cfg: &Config, action: Action) -> bool {
+    if shortcuts_available() {
+        return COPY_KEYS.with(|keys| keys.borrow().held(action));
+    }
+    Keyboard::system_held(Bindings::from_config(cfg), action, |vk| unsafe {
+        GetAsyncKeyState(vk as i32) as u16 & 0x8000 != 0
+    })
+}
+
+pub fn translation_keys_still_held(cfg: &Config) -> bool {
+    if shortcuts_available() {
+        COPY_KEYS.with(|keys| keys.borrow().selected_keys_held(Action::Translate))
+    } else {
+        hold_is_down(cfg, Action::Translate)
+    }
 }
 
 pub fn shortcut_armed() -> bool {
@@ -596,7 +608,6 @@ pub fn cancel() {
 }
 pub fn shutdown() {
     cancel();
-    KEY.store(0, Ordering::Release);
     STATE.with(|state| {
         if let Some(st) = state.borrow_mut().take() {
             unsafe {

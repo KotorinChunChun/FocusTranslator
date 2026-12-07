@@ -3,6 +3,7 @@
 // チップ操作は chip_handler モジュールに委譲する。
 use crate::capture;
 use crate::config::Config;
+use crate::copy_shortcuts::Action;
 use crate::detect;
 use crate::engine;
 use crate::logviewer;
@@ -17,14 +18,12 @@ use overlay::OverlayContent;
 use std::cell::RefCell;
 use std::sync::Arc;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
-use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, HOT_KEY_MODIFIERS, RegisterHotKey, UnregisterHotKey, VK_ESCAPE,
-};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetCursorPos, KillTimer, MB_ICONWARNING, MB_OK, MessageBoxW,
-    SetForegroundWindow, SetTimer, SetWindowTextW, WindowFromPoint,
+    GA_ROOT, GetAncestor, GetCursorPos, KillTimer, SetForegroundWindow, SetTimer, SetWindowTextW,
+    WindowFromPoint,
 };
-use windows::core::{PCWSTR, w};
+use windows::core::PCWSTR;
 
 /// 埋め込みリソース(build.rs で ID "1" として同梱)からアプリアイコンを取得する。
 #[allow(clippy::manual_dangling_ptr)]
@@ -49,8 +48,6 @@ pub const WM_APP_CFG: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 5;
 pub const WM_APP_DETECT: u32 = windows::Win32::UI::WindowsAndMessaging::WM_APP + 6;
 
 pub const TIMER_POLL: usize = 1;
-pub const HOTKEY_REGION: i32 = 1;
-pub const MOD_NOREPEAT_VALUE: u32 = 0x4000;
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum Mode {
@@ -288,7 +285,7 @@ pub unsafe extern "system" fn wndproc(
             }
             LRESULT(0)
         }
-        windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY if wparam.0 as i32 == HOTKEY_REGION => {
+        crate::text_capture::WM_REGION_SHORTCUT => {
             let inst = with_app(|app| app.instance).unwrap_or_default();
             region::start(inst, hwnd);
             LRESULT(0)
@@ -360,10 +357,6 @@ pub unsafe extern "system" fn wndproc(
         windows::Win32::UI::WindowsAndMessaging::WM_DESTROY => {
             tray::remove_icon(hwnd);
             unsafe {
-                let _ = windows::Win32::UI::Input::KeyboardAndMouse::UnregisterHotKey(
-                    Some(hwnd),
-                    HOTKEY_REGION,
-                );
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_POLL);
                 windows::Win32::UI::WindowsAndMessaging::PostQuitMessage(0);
             }
@@ -421,13 +414,6 @@ fn tick_edit_undo_hotkey() {
     }
 }
 
-/// 2つの設定欄をAND条件で評価する。「なし」は空欄として扱い、両方「なし」の場合は無効。
-fn configured_key_down(first: &str, second: &str) -> bool {
-    Config::key_condition_down(first, second, |vk| unsafe {
-        (GetAsyncKeyState(vk) as u16 & 0x8000) != 0
-    })
-}
-
 /// 100ms周期のポーリング (SPEC §4)
 pub fn tick() {
     // 範囲選択ウィンドウが前面化できなかった場合もESCを取りこぼさない。
@@ -438,8 +424,9 @@ pub fn tick() {
     tick_edit_undo_hotkey();
     let shortcut_armed = crate::text_capture::shortcut_armed();
     let action = with_app(|app| {
-        let held = configured_key_down(&app.cfg.hold_key, &app.cfg.hold_key2);
-        app.wait_for_hold_release = held && (shortcut_armed || app.wait_for_hold_release);
+        let held = crate::text_capture::hold_is_down(&app.cfg, Action::Translate);
+        app.wait_for_hold_release = crate::text_capture::translation_keys_still_held(&app.cfg)
+            && (shortcut_armed || app.wait_for_hold_release);
         let down = held && !app.wait_for_hold_release;
         let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
 
@@ -489,17 +476,10 @@ pub fn tick() {
 /// 領域検出モード (デバッグ) のポーリング
 fn tick_detect(suppress: bool) {
     let action = with_app(|app| {
-        let preview_conflicts = Config::key_conditions_conflict(
-            &app.cfg.hold_key,
-            &app.cfg.hold_key2,
-            &app.cfg.detect_key,
-            &app.cfg.detect_key2,
-        );
         let down = (app.cfg.detect_enabled
-            && configured_key_down(&app.cfg.hold_key, &app.cfg.hold_key2))
+            && crate::text_capture::hold_is_down(&app.cfg, Action::Translate))
             || (app.cfg.preview_detect_enabled
-                && !preview_conflicts
-                && configured_key_down(&app.cfg.detect_key, &app.cfg.detect_key2));
+                && crate::text_capture::hold_is_down(&app.cfg, Action::Preview));
         if suppress || !down {
             if app.detect_on {
                 app.detect_on = false;
@@ -871,29 +851,6 @@ pub fn reload_config(hwnd: HWND) {
             unsafe {
                 let _ = KillTimer(Some(hwnd), TIMER_POLL);
                 SetTimer(Some(hwnd), TIMER_POLL, app.cfg.poll_ms, None);
-                let _ = UnregisterHotKey(Some(hwnd), HOTKEY_REGION);
-                let (mods, vk) = app.cfg.region_hotkey_parsed();
-                if RegisterHotKey(
-                    Some(hwnd),
-                    HOTKEY_REGION,
-                    HOT_KEY_MODIFIERS(mods | MOD_NOREPEAT_VALUE),
-                    vk,
-                )
-                .is_err()
-                {
-                    if crate::management::hidden_startup() && !crate::settings::is_open() {
-                        crate::util::app_log("範囲指定ホットキーを再登録できませんでした。");
-                    } else {
-                        MessageBoxW(
-                            Some(hwnd),
-                            w!(
-                                "範囲指定ホットキーを登録できませんでした。他のアプリと衝突しています。"
-                            ),
-                            crate::util::display_name_pcwstr(),
-                            MB_OK | MB_ICONWARNING,
-                        );
-                    }
-                }
             }
         }
         // オーバーレイが非表示のときは同期しない。sync_overlay→overlay::update は
