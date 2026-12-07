@@ -372,15 +372,95 @@ fn legacy_copy(value: &str) -> Option<Binding> {
     (key != 0 && binding.modifiers != [Side::None; 4]).then_some(binding)
 }
 
+// SSCapture と同じく、表示名と Win32 の物理入力を別に扱う。
+const SPECIAL_KEYS: &[(u16, &str)] = &[
+    (0x08, "Backspace"),
+    (0x09, "Tab"),
+    (0x0C, "Clear"),
+    (0x0D, "Enter"),
+    (0x13, "Pause"),
+    (0x14, "Caps Lock／英数"),
+    (0x15, "カタカナ／ひらがな"),
+    (0x19, "漢字"),
+    (0x1C, "変換"),
+    (0x1D, "無変換"),
+    (0x20, "Space"),
+    (0x21, "Page Up"),
+    (0x22, "Page Down"),
+    (0x23, "End"),
+    (0x24, "Home"),
+    (0x25, "←（左）"),
+    (0x26, "↑（上）"),
+    (0x27, "→（右）"),
+    (0x28, "↓（下）"),
+    (0x2C, "Print Screen"),
+    (0x2D, "Insert"),
+    (0x2E, "Delete"),
+    (0x5D, "メニュー"),
+    (0x6A, "テンキー ×"),
+    (0x6B, "テンキー ＋"),
+    (0x6C, "テンキー 区切り"),
+    (0x6D, "テンキー −"),
+    (0x6E, "テンキー ."),
+    (0x6F, "テンキー ÷"),
+    (0x90, "Num Lock"),
+    (0x91, "Scroll Lock"),
+    (0xA6, "ブラウザー 戻る"),
+    (0xA7, "ブラウザー 進む"),
+    (0xAD, "音量 ミュート"),
+    (0xAE, "音量 −"),
+    (0xAF, "音量 ＋"),
+    (0xB0, "次のトラック"),
+    (0xB1, "前のトラック"),
+    (0xB2, "メディア 停止"),
+    (0xB3, "再生／一時停止"),
+    (0xF3, "半角／全角"),
+];
+const SYMBOL_KEYS: &[(u16, &str)] = &[
+    (0xBA, ":"),
+    (0xBB, ";"),
+    (0xBC, ","),
+    (0xBD, "-"),
+    (0xBE, "."),
+    (0xBF, "？"),
+    (0xC0, "@"),
+    (0xDB, "["),
+    (0xDC, "￥"),
+    (0xDD, "]"),
+    (0xDE, "^"),
+    (0xDF, "OEM 8"),
+    (0xE2, "ろ／\\"),
+];
+
 pub fn key_name(key: u16) -> Option<String> {
-    Some(match key {
-        0 => "なし".into(),
-        0xBF => "？".into(),
-        0xDC => "￥".into(),
-        0x30..=0x39 | 0x41..=0x5A => char::from_u32(key.into())?.to_string(),
-        0x70..=0x87 => format!("F{}", key - 0x70 + 1),
-        _ => return None,
-    })
+    match key {
+        0 => Some("なし".into()),
+        0x30..=0x39 | 0x41..=0x5A => char::from_u32(key.into()).map(|ch| ch.to_string()),
+        0x60..=0x69 => Some(format!("テンキー {}", key - 0x60)),
+        0x70..=0x87 => Some(format!("F{}", key - 0x70 + 1)),
+        _ => SPECIAL_KEYS
+            .iter()
+            .chain(SYMBOL_KEYS)
+            .find_map(|&(vk, name)| (vk == key).then(|| name.to_owned())),
+    }
+}
+
+/// OEMキーの見た目は現在の入力配列に合わせ、設定値には従来の仮想キーコードを保存する。
+pub fn key_display(
+    key: u16,
+    layout: windows::Win32::UI::Input::KeyboardAndMouse::HKL,
+) -> Option<String> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_CHAR, MapVirtualKeyExW};
+    let name = key_name(key)?;
+    if !SYMBOL_KEYS.iter().any(|&(vk, _)| vk == key) || matches!(key, 0xBF | 0xDC | 0xE2) {
+        return Some(name);
+    }
+    let mapped = unsafe { MapVirtualKeyExW(key.into(), MAPVK_VK_TO_CHAR, Some(layout)) } & 0xffff;
+    Some(
+        char::from_u32(mapped)
+            .filter(|ch| !ch.is_control())
+            .map_or(name, |ch| ch.to_string()),
+    )
 }
 
 fn parse_key(value: &str) -> Option<u16> {
@@ -403,7 +483,29 @@ pub fn primary_keys() -> impl Iterator<Item = u16> {
         .chain(0x41..=0x5A)
         .chain(0x30..=0x39)
         .chain(0x70..=0x87)
-        .chain([0xBF, 0xDC])
+        .chain(SPECIAL_KEYS.iter().map(|&(vk, _)| vk))
+        .chain(0x60..=0x69)
+        .chain(SYMBOL_KEYS.iter().map(|&(vk, _)| vk))
+}
+
+/// 日本語配列の記号と、左右を区別しないコードで届いた修飾キーを補正する。
+pub fn hook_key(vk: u16, scan: u32, extended: bool) -> u16 {
+    match (vk, scan, extended) {
+        (0x10, 0x2A, _) => 0xA0,
+        (0x10, 0x36, _) => 0xA1,
+        (0x11, 0x1D, false) => 0xA2,
+        (0x11, 0x1D, true) => 0xA3,
+        (0x12, 0x38, false) => 0xA4,
+        (0x12, 0x38, true) => 0xA5,
+        (0xF3 | 0xF4, 0x29, false) => 0xF3,
+        (0xF0, 0x3A, false) => 0x14,
+        (0xF2, 0x70, false) => 0x15,
+        // E0 35 はテンキーの÷なので別キーに保つ。
+        (0x00 | 0xBF | 0xE5, 0x35, false) => 0xBF,
+        (0x00 | 0xDC | 0xE2 | 0xFF | 0xE5, 0x7D, false) => 0xDC,
+        (0x00 | 0xDC | 0xE2 | 0xFF | 0xE5, 0x73, false) => 0xE2,
+        _ => vk,
+    }
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
@@ -508,6 +610,48 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn instant_copy_normalizes_jis_scans_without_merging_the_keypad() {
+        assert_eq!(hook_key(0x10, 0x36, false), 0xA1);
+        assert_eq!(hook_key(0x11, 0x1D, true), 0xA3);
+        assert_eq!(hook_key(0xE5, 0x35, false), 0xBF);
+        assert_eq!(hook_key(0xE2, 0x7D, false), 0xDC);
+        assert_eq!(hook_key(0xDC, 0x73, false), 0xE2);
+        assert_eq!(hook_key(0x6F, 0x35, true), 0x6F);
+        assert_eq!(hook_key(0xF4, 0x29, false), 0xF3);
+        assert_eq!(hook_key(0xF2, 0x70, false), 0x15);
+        let mut keyboard = Keyboard::default();
+        keyboard.configure(Bindings::from_config(&Config::default()));
+        keyboard.event(hook_key(0x11, 0x1D, true), false, true);
+        keyboard.event(hook_key(0x10, 0x36, false), false, true);
+        assert_eq!(
+            keyboard
+                .event(hook_key(0xE5, 0x35, false), false, true)
+                .trigger,
+            Some(Action::CopyText)
+        );
+        assert_eq!(
+            keyboard
+                .event(hook_key(0xE2, 0x7D, false), false, true)
+                .trigger,
+            Some(Action::CopyImage)
+        );
+    }
+
+    #[test]
+    fn instant_copy_key_catalog_has_unique_codes_and_reserves_escape() {
+        use std::collections::BTreeSet;
+        let codes: Vec<_> = primary_keys().collect();
+        assert_eq!(codes.len(), codes.iter().collect::<BTreeSet<_>>().len());
+        assert!(!codes.contains(&0x1B));
+        assert!(codes.iter().all(|&vk| key_name(vk).is_some()));
+        for key in [
+            0x09, 0x0D, 0x1C, 0x20, 0x25, 0x2C, 0x2E, 0x60, 0x6F, 0xBF, 0xDC, 0xE2,
+        ] {
+            assert!(codes.contains(&key), "{key:X}");
+        }
+    }
 
     #[test]
     fn shortcut_layout_restores_old_bindings_without_enabling_preview() {

@@ -242,6 +242,7 @@ pub struct Config {
     pub instant_text_shortcut: String,
     pub instant_image_shortcut: String,
     pub shortcut_bindings: Option<crate::copy_shortcuts::Bindings>,
+    pub instant_copy_feedback: bool,
     /// GetAsyncKeyState の監視周期 (ms)
     pub poll_ms: u32,
     /// ホールドピン留めまでの秒数 (既定: 3秒)
@@ -520,6 +521,7 @@ impl Default for Config {
             instant_text_shortcut: crate::copy_shortcuts::DEFAULT_TEXT.into(),
             instant_image_shortcut: crate::copy_shortcuts::DEFAULT_IMAGE.into(),
             shortcut_bindings: None,
+            instant_copy_feedback: true,
             poll_ms: 100,
             pin_hold_seconds: 3,
             region_hotkey: "Ctrl+Alt+Shift+T".into(),

@@ -2,6 +2,7 @@
 //! フック内では状態更新と通知だけを行い、UIA/OCRは単一ワーカーで処理する。
 use crate::{
     config::Config,
+    copy_feedback::{self, Feedback},
     copy_recognition::{self, Target},
     copy_shortcuts::{Action, Bindings, Keyboard, Kind},
     detect,
@@ -90,11 +91,13 @@ struct PendingClipboard {
     data: ClipboardData,
     deadline: Instant,
     sequence: Option<u32>,
+    point: POINT,
 }
 struct Answer {
     ticket: Ticket,
     target: Result<Option<CopyResult>, String>,
     clipboard_sequence: Option<u32>,
+    point: POINT,
 }
 pub struct InstantCopy {
     kind: Kind,
@@ -166,6 +169,7 @@ pub fn configure(cfg: &Config, instance: HINSTANCE, main: HWND) {
                         ticket: job.ticket,
                         target,
                         clipboard_sequence: job.clipboard_sequence,
+                        point: job.point,
                     })
                     .is_err()
                 {
@@ -220,9 +224,13 @@ pub fn configure(cfg: &Config, instance: HINSTANCE, main: HWND) {
 unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let event = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        let vk = event.vkCode as u16;
+        let vk = crate::copy_shortcuts::hook_key(
+            event.vkCode as u16,
+            event.scanCode,
+            event.flags.contains(LLKHF_EXTENDED),
+        );
         let up = event.flags.contains(LLKHF_UP);
-        let allow_copy = !crate::settings::is_open() && !crate::region::is_open();
+        let allow_copy = !crate::region::is_open();
         let outcome = COPY_KEYS.with(|keys| keys.borrow_mut().event(vk, up, allow_copy));
         match outcome.trigger {
             Some(Action::CopyText) => post_copy(Kind::Text),
@@ -354,9 +362,7 @@ pub fn translation_keys_still_held(cfg: &Config) -> bool {
 }
 
 pub fn shortcut_armed() -> bool {
-    !crate::settings::is_open()
-        && !crate::region::is_open()
-        && COPY_KEYS.with(|keys| keys.borrow().armed())
+    !crate::region::is_open() && COPY_KEYS.with(|keys| keys.borrow().armed())
 }
 
 fn clipboard_sequence() -> u32 {
@@ -399,6 +405,7 @@ pub fn handle_key(kind: usize, cfg: &Config) {
             return;
         };
         if kind == 1 {
+            copy_feedback::hide();
             st.flow.begin();
             st.selection = None;
             st.drag_start = None;
@@ -468,6 +475,7 @@ pub fn tick(cfg: &Config) {
             if answer.ticket.final_copy {
                 st.awaiting_final = false;
             }
+            let show_feedback = cfg.instant_copy_feedback && answer.clipboard_sequence.is_some();
             let data = match answer.target {
                 Ok(Some(CopyResult::Text(target))) if !target.text.trim().is_empty() => {
                     if answer.ticket.final_copy {
@@ -479,12 +487,18 @@ pub fn tick(cfg: &Config) {
                 }
                 Ok(Some(CopyResult::Image(dib))) => Some(ClipboardData::Image(dib)),
                 Ok(_) => {
+                    if show_feedback {
+                        copy_feedback::show(st.instance, answer.point, Feedback::NoTarget);
+                    }
                     if st.flow.holding {
                         st.paint(Vec::new());
                     }
                     None
                 }
                 Err(error) => {
+                    if show_feedback {
+                        copy_feedback::show(st.instance, answer.point, Feedback::Failed);
+                    }
                     if st.flow.holding {
                         st.paint(Vec::new());
                     }
@@ -497,6 +511,7 @@ pub fn tick(cfg: &Config) {
                     data,
                     deadline: Instant::now() + Duration::from_millis(600),
                     sequence: answer.clipboard_sequence,
+                    point: answer.point,
                 });
             }
         }
@@ -511,6 +526,17 @@ pub fn tick(cfg: &Config) {
                     ClipboardData::Image(dib) => crate::util::set_clipboard_dib(st.main, dib),
                 };
             if expired || written {
+                if cfg.instant_copy_feedback && pending.sequence.is_some() {
+                    let result = if written {
+                        Feedback::Copied(match &pending.data {
+                            ClipboardData::Text(_) => Kind::Text,
+                            ClipboardData::Image(_) => Kind::Image,
+                        })
+                    } else {
+                        Feedback::Failed
+                    };
+                    copy_feedback::show(st.instance, pending.point, result);
+                }
                 st.clipboard = None;
             }
         }
@@ -599,6 +625,7 @@ pub fn active() -> bool {
     })
 }
 pub fn cancel() {
+    copy_feedback::hide();
     ACTIVE.store(false, Ordering::Release);
     STATE.with(|state| {
         if let Some(st) = state.borrow_mut().as_mut() {

@@ -9,6 +9,7 @@ mod capture_plan;
 mod chip_handler;
 mod clipboard_text;
 mod config;
+mod copy_feedback;
 mod copy_recognition;
 mod copy_shortcuts;
 mod detect;

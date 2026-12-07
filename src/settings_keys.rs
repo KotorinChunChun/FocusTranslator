@@ -1,5 +1,5 @@
 //! 「1. 操作」のキー一覧と設定タブ。既存コントロールの通知先は設定ウィンドウのまま。
-use crate::copy_shortcuts::{Action, Binding, Bindings, Handling, Side, key_name, primary_keys};
+use crate::copy_shortcuts::{Action, Binding, Bindings, Handling, Side, key_display, primary_keys};
 use crate::ui_helpers::{
     check_get, check_set, checkbox, combo, combo_sel, ctl, get_dlg_item, label, set_ctl_text,
 };
@@ -7,7 +7,7 @@ use crate::util::to_wide;
 use std::cell::RefCell;
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Controls::*;
-use windows::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{EnableWindow, GetKeyboardLayout, HKL};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{BOOL, PCWSTR, PWSTR, w};
 
@@ -141,6 +141,12 @@ pub fn tab_changed(param: LPARAM) -> bool {
     header.idFrom == TAB as usize && header.code == TCN_SELCHANGE
 }
 
+pub fn set_apply_enabled(h: HWND, enabled: bool) {
+    unsafe {
+        let _ = EnableWindow(get_dlg_item(h, APPLY), enabled);
+    }
+}
+
 pub fn status(h: HWND, message: &str, error: bool) {
     PAGES.with(|pages| pages.borrow_mut().error = error);
     set_ctl_text(h, STATUS, message);
@@ -204,6 +210,9 @@ pub fn build(h: HWND, instance: HINSTANCE) {
         checkbox(h, instance, "有効", 230, y + 2, 62, id);
         for column in 0..6 {
             let field = combo(h, instance, x(column), y, 105, id + column + 1);
+            if column == 4 {
+                crate::ui_helpers::combo_set_dropped_width(field, 176);
+            }
             let text = match column {
                 4 if action.is_hold() => w!("「なし」を選ぶと修飾キーだけで操作できます。"),
                 4 => w!("主キーを「なし」にすると割り当てを無効にします。"),
@@ -235,11 +244,14 @@ pub fn build(h: HWND, instance: HINSTANCE) {
 fn write_main_keys(h: HWND, field: i32, binding: Binding) {
     let combo = get_dlg_item(h, field);
     crate::ui_helpers::combo_reset_content(combo);
+    let foreground = unsafe { GetForegroundWindow() };
+    let thread = unsafe { GetWindowThreadProcessId(foreground, None) };
+    let layout = unsafe { GetKeyboardLayout(thread) };
     for key in primary_keys() {
-        add_main_key(combo, key, 0);
+        add_main_key(combo, key, 0, layout);
     }
     if binding.second_key != 0 {
-        add_main_key(combo, binding.key, binding.second_key);
+        add_main_key(combo, binding.key, binding.second_key, layout);
     }
     let encoded = usize::from(binding.key) | (usize::from(binding.second_key) << 16);
     let index = if binding.second_key != 0 {
@@ -252,11 +264,11 @@ fn write_main_keys(h: HWND, field: i32, binding: Binding) {
     crate::ui_helpers::combo_set_sel(combo, index);
 }
 
-fn add_main_key(combo: HWND, key: u16, second: u16) {
-    let mut name = key_name(key).unwrap_or_default();
+fn add_main_key(combo: HWND, key: u16, second: u16, layout: HKL) {
+    let mut name = key_display(key, layout).unwrap_or_default();
     if second != 0 {
         name.push('+');
-        name.push_str(&key_name(second).unwrap_or_default());
+        name.push_str(&key_display(second, layout).unwrap_or_default());
     }
     let wide = to_wide(&name);
     unsafe {
@@ -308,7 +320,7 @@ pub fn populate(h: HWND, values: Bindings) {
     }
 }
 
-pub fn read(h: HWND) -> Result<Bindings, String> {
+pub fn read(h: HWND) -> Bindings {
     let mut result = Bindings::default();
     for (index, action) in Action::ALL.into_iter().enumerate() {
         let id = row(index);
@@ -330,7 +342,7 @@ pub fn read(h: HWND) -> Result<Bindings, String> {
             },
         );
     }
-    result.validated()
+    result
 }
 
 fn refresh_row(h: HWND, index: usize) {
@@ -350,9 +362,9 @@ fn refresh_row(h: HWND, index: usize) {
     }
 }
 
-pub fn command(h: HWND, id: i32, notification: u32) -> bool {
+pub fn command(h: HWND, id: i32, notification: u32) -> Option<bool> {
     if !(FIRST_ROW..FIRST_ROW + FIELDS * Action::ALL.len() as i32).contains(&id) {
-        return false;
+        return None;
     }
     let index = ((id - FIRST_ROW) / FIELDS) as usize;
     let column = id - row(index);
@@ -361,7 +373,7 @@ pub fn command(h: HWND, id: i32, notification: u32) -> bool {
             check_set(h, row(index), false);
         }
         refresh_row(h, index);
-        status(h, "未適用", false);
+        return Some(true);
     }
-    true
+    Some(false)
 }

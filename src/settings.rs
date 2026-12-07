@@ -57,6 +57,7 @@ const IDC_PROF_TYPE: i32 = 140;
 const IDC_DETECT_MODE: i32 = 145;
 const IDC_PREVIEW_DETECT_MODE: i32 = 147;
 const IDC_PIN_HOLD: i32 = 151;
+const IDC_COPY_FEEDBACK: i32 = 205;
 /// プロンプト編集ウィンドウを開くボタン (SPECv0.4.7 §6.1)
 const IDC_PROMPT_TR_BTN: i32 = 152;
 const IDC_PROMPT_OCR_BTN: i32 = 153;
@@ -175,6 +176,7 @@ thread_local! {
     /// ウィンドウ破棄中フラグ: 子コントロール破棄過程の EN_KILLFOCUS で
     /// 不完全なUI状態が自動保存されるのを防ぐ。
     static CLOSING: RefCell<bool> = const { RefCell::new(false) };
+    static APPLIED_OPERATION: RefCell<Option<OperationDraft>> = const { RefCell::new(None) };
 }
 
 pub fn hwnd() -> HWND {
@@ -346,6 +348,15 @@ fn build_controls(h: HWND, inst: HINSTANCE) {
         174,
     );
     edit(h, inst, cx, y + STEP * 3, 72, IDC_PIN_HOLD);
+    checkbox(
+        h,
+        inst,
+        "文字・画像コピーの結果を表示",
+        lx,
+        y + STEP * 4,
+        240,
+        IDC_COPY_FEEDBACK,
+    );
     ctl(
         h,
         inst,
@@ -353,7 +364,7 @@ fn build_controls(h: HWND, inst: HINSTANCE) {
         "",
         WINDOW_STYLE(0),
         lx,
-        y + STEP * 4 + 2,
+        y + STEP * 5 + 2,
         950,
         24,
         operation_keys::STATUS,
@@ -2226,40 +2237,88 @@ fn confirm_default_consents(h: HWND, cfg: &mut Config) {
     }
 }
 
-fn populate_operation(h: HWND, cfg: &Config) {
+#[derive(PartialEq, Eq)]
+struct OperationDraft {
+    bindings: Bindings,
+    poll: String,
+    pin: String,
+    detect: bool,
+    preview_detect: bool,
+    copy_feedback: bool,
+}
+
+impl OperationDraft {
+    fn read(h: HWND) -> Self {
+        Self {
+            bindings: operation_keys::read(h),
+            poll: get_ctl_text(h, IDC_POLL).trim().into(),
+            pin: get_ctl_text(h, IDC_PIN_HOLD).trim().into(),
+            detect: check_get(h, IDC_DETECT_MODE),
+            preview_detect: check_get(h, IDC_PREVIEW_DETECT_MODE),
+            copy_feedback: check_get(h, IDC_COPY_FEEDBACK),
+        }
+    }
+}
+
+fn set_operation_fields(h: HWND, cfg: &Config) {
     operation_keys::populate(h, Bindings::from_config(cfg));
     check_set(h, IDC_DETECT_MODE, cfg.detect_enabled);
     check_set(h, IDC_PREVIEW_DETECT_MODE, cfg.preview_detect_enabled);
+    check_set(h, IDC_COPY_FEEDBACK, cfg.instant_copy_feedback);
     set_ctl_text(h, IDC_POLL, &cfg.poll_ms.to_string());
     set_ctl_text(h, IDC_PIN_HOLD, &cfg.pin_hold_seconds.to_string());
+}
+
+fn populate_operation(h: HWND, cfg: &Config) {
+    set_operation_fields(h, cfg);
+    APPLIED_OPERATION.with(|saved| *saved.borrow_mut() = Some(OperationDraft::read(h)));
+    operation_keys::set_apply_enabled(h, false);
     operation_keys::status(h, "", false);
 }
 
+fn operation_changed(h: HWND) {
+    let dirty = APPLIED_OPERATION.with(|saved| {
+        saved
+            .borrow()
+            .as_ref()
+            .is_some_and(|saved| *saved != OperationDraft::read(h))
+    });
+    operation_keys::set_apply_enabled(h, dirty);
+    operation_keys::status(h, if dirty { "未適用" } else { "" }, false);
+}
+
 fn apply_operation(h: HWND) -> Result<(), String> {
-    let bindings = operation_keys::read(h)?;
+    let draft = OperationDraft::read(h);
+    let changed = APPLIED_OPERATION
+        .with(|saved| saved.borrow().as_ref().is_some_and(|saved| *saved != draft));
+    if !changed {
+        return Ok(());
+    }
+    let bindings = draft.bindings.validated()?;
     if !crate::management::passive() && !crate::text_capture::shortcuts_available() {
         return Err("ショートカットの入力を開始できません。アプリを再起動してください。".into());
     }
-    let poll: u32 = get_ctl_text(h, IDC_POLL)
-        .trim()
+    let poll: u32 = draft
+        .poll
         .parse()
         .map_err(|_| "監視周期を20〜1000の整数で入力してください。")?;
     if !(20..=1000).contains(&poll) {
         return Err("監視周期を20〜1000の整数で入力してください。".into());
     }
-    let pin = get_ctl_text(h, IDC_PIN_HOLD)
-        .trim()
+    let pin = draft
+        .pin
         .parse()
         .map_err(|_| "ピン留め長押し時間を0以上の整数で入力してください。")?;
     let mut cfg = Config::load();
     cfg.shortcut_bindings = Some(bindings);
     cfg.poll_ms = poll;
     cfg.pin_hold_seconds = pin;
-    cfg.detect_enabled = check_get(h, IDC_DETECT_MODE);
-    cfg.preview_detect_enabled = check_get(h, IDC_PREVIEW_DETECT_MODE);
+    cfg.detect_enabled = draft.detect;
+    cfg.preview_detect_enabled = draft.preview_detect;
+    cfg.instant_copy_feedback = draft.copy_feedback;
     cfg.try_save()
         .map_err(|error| format!("操作設定を保存できませんでした。{error}"))?;
-    operation_keys::populate(h, bindings);
+    populate_operation(h, &cfg);
     unsafe {
         let _ = PostMessageW(
             Some(crate::app_state::main_hwnd()),
@@ -2295,7 +2354,10 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         WM_COMMAND => {
             let id = (wparam.0 & 0xFFFF) as i32;
             let notif = ((wparam.0 >> 16) & 0xFFFF) as u32;
-            if operation_keys::command(h, id, notif) {
+            if let Some(changed) = operation_keys::command(h, id, notif) {
+                if changed {
+                    operation_changed(h);
+                }
                 return LRESULT(0);
             }
             // 設定の即時保存 (SPECv0.4.7 改): コンボは選択変更時、チェックボックスは
@@ -2308,14 +2370,16 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
                     Err(error) => operation_keys::status(h, &error, true),
                 },
                 operation_keys::RESET if notif == BN_CLICKED => {
-                    populate_operation(h, &Config::default());
-                    operation_keys::status(h, "未適用", false);
+                    set_operation_fields(h, &Config::default());
+                    operation_changed(h);
                 }
-                IDC_DETECT_MODE | IDC_PREVIEW_DETECT_MODE if notif == BN_CLICKED => {
-                    operation_keys::status(h, "未適用", false);
+                IDC_DETECT_MODE | IDC_PREVIEW_DETECT_MODE | IDC_COPY_FEEDBACK
+                    if notif == BN_CLICKED =>
+                {
+                    operation_changed(h);
                 }
                 IDC_POLL | IDC_PIN_HOLD if notif == EN_CHANGE => {
-                    operation_keys::status(h, "未適用", false);
+                    operation_changed(h);
                 }
                 IDC_SRCLANG | IDC_LANG | IDC_OVERLAY_THEME
                     if notif == windows::Win32::UI::WindowsAndMessaging::CBN_SELCHANGE =>
@@ -2861,6 +2925,7 @@ unsafe extern "system" fn wndproc(h: HWND, msg: u32, wparam: WPARAM, lparam: LPA
         }
         WM_DESTROY => {
             operation_keys::clear();
+            APPLIED_OPERATION.with(|saved| *saved.borrow_mut() = None);
             WND.with(|w| *w.borrow_mut() = 0);
             CLOSING.with(|f| *f.borrow_mut() = false);
             LRESULT(0)

@@ -256,7 +256,7 @@ pub unsafe extern "system" fn wndproc(
         }
         crate::text_capture::WM_INSTANT_COPY => {
             let request = unsafe { crate::text_capture::take_shortcut(lparam) };
-            if !crate::settings::is_open() && !region::is_open() {
+            if !region::is_open() {
                 with_app(|app| {
                     app.wait_for_hold_release = true;
                     app.hold = false;
@@ -286,6 +286,7 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         crate::text_capture::WM_REGION_SHORTCUT => {
+            crate::copy_feedback::hide();
             let inst = with_app(|app| app.instance).unwrap_or_default();
             region::start(inst, hwnd);
             LRESULT(0)
@@ -519,6 +520,7 @@ fn tick_detect(suppress: bool) {
 
 /// 認識サイクルの開始準備
 fn start_cycle_params(app: &mut App) -> Option<(u64, i32, i32, isize, Config, isize)> {
+    crate::copy_feedback::hide();
     // 画像編集画面を開いたまま新規キャプチャした場合は、古い編集セッションを破棄してから開始する。
     overlay::exit_edit_mode();
     let mut pt = POINT::default();
