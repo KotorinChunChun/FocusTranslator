@@ -1,13 +1,13 @@
 // 範囲指定モード (SPEC §3.2): Ctrl+Alt+Shift+T で半透明オーバーレイを表示し、
 // ドラッグ選択した矩形を main へ WM_APP_REGION で通知する。
 use std::cell::RefCell;
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     BeginPaint, CreateSolidBrush, EndPaint, FillRect, FrameRect, HGDIOBJ, InvalidateRect,
     PAINTSTRUCT,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE,
+    GetAsyncKeyState, ReleaseCapture, SetCapture, VK_ESCAPE, VK_SPACE,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, DestroyWindow, GetSystemMetrics, IDC_CROSS, IsWindow,
@@ -18,18 +18,24 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+mod drag;
+use drag::Drag;
+
 struct SelState {
     main_hwnd: isize,
     origin: (i32, i32), // 仮想スクリーン原点
-    dragging: bool,
-    start: POINT,
-    cur: POINT,
+    size: (i32, i32),
+    drag: Option<Drag>,
 }
 
 thread_local! {
     static STATE: RefCell<Option<SelState>> = const { RefCell::new(None) };
     static REGISTERED: RefCell<bool> = const { RefCell::new(false) };
     static WND: RefCell<isize> = const { RefCell::new(0) };
+}
+
+fn space_down() -> bool {
+    unsafe { GetAsyncKeyState(VK_SPACE.0 as i32) < 0 }
 }
 
 fn hwnd() -> HWND {
@@ -91,9 +97,8 @@ pub fn start(instance: HINSTANCE, main_hwnd: HWND) {
             *s.borrow_mut() = Some(SelState {
                 main_hwnd: main_hwnd.0 as isize,
                 origin: (vx, vy),
-                dragging: false,
-                start: POINT::default(),
-                cur: POINT::default(),
+                size: (vw, vh),
+                drag: None,
             })
         });
 
@@ -131,9 +136,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             }
             STATE.with(|s| {
                 if let Some(st) = s.borrow_mut().as_mut() {
-                    st.dragging = true;
-                    st.start = POINT { x, y };
-                    st.cur = POINT { x, y };
+                    st.drag = Some(Drag::new((x, y), st.size));
                 }
             });
             LRESULT(0)
@@ -142,10 +145,8 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             let dragging = STATE.with(|s| {
-                if let Some(st) = s.borrow_mut().as_mut()
-                    && st.dragging
-                {
-                    st.cur = POINT { x, y };
+                if let Some(drag) = s.borrow_mut().as_mut().and_then(|st| st.drag.as_mut()) {
+                    drag.update((x, y), space_down());
                     return true;
                 }
                 false
@@ -166,15 +167,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 let _ = DestroyWindow(hwnd);
             }
             if let Some(st) = info
-                && st.dragging
+                && let Some(mut drag) = st.drag
             {
                 let x = (lparam.0 & 0xFFFF) as i16 as i32;
                 let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-                let left = st.start.x.min(x) + st.origin.0;
-                let top = st.start.y.min(y) + st.origin.1;
-                let right = st.start.x.max(x) + st.origin.0;
-                let bottom = st.start.y.max(y) + st.origin.1;
-                if right - left >= 8 && bottom - top >= 8 {
+                drag.update((x, y), space_down());
+                if let Some([left, top, right, bottom]) = drag.selection(st.origin) {
                     let rect = Box::new(RECT {
                         left,
                         top,
@@ -212,15 +210,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 FillRect(hdc, &ps.rcPaint, bg);
                 let _ = windows::Win32::Graphics::Gdi::DeleteObject(HGDIOBJ(bg.0));
                 STATE.with(|s| {
-                    if let Some(st) = s.borrow().as_ref()
-                        && st.dragging
-                    {
-                        let r = RECT {
-                            left: st.start.x.min(st.cur.x),
-                            top: st.start.y.min(st.cur.y),
-                            right: st.start.x.max(st.cur.x),
-                            bottom: st.start.y.max(st.cur.y),
-                        };
+                    if let Some(drag) = s.borrow().as_ref().and_then(|st| st.drag.as_ref()) {
+                        let [left, top, right, bottom] = drag.bounds();
+                        let r = RECT { left, top, right, bottom };
                         let sel = CreateSolidBrush(COLORREF(0x00E0B060));
                         FrameRect(hdc, &r, sel);
                         let inner = RECT {
