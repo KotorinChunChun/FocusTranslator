@@ -38,10 +38,7 @@ pub struct SourceMsg {
 pub enum WorkerMsg {
     Source(Box<SourceMsg>),
     Translation {
-        text: String,
-        badge: Option<String>,
-        /// None: 通常の翻訳結果。Some: 翻訳以外の変換結果として表示する見出し。
-        heading: Option<String>,
+        result: crate::app_state::results::Translation,
         ms: u128,
         recog_id: Option<i64>,
     },
@@ -549,6 +546,30 @@ pub fn paragraph_from_text(full: &str, ocr_line: &str) -> Option<String> {
     None
 }
 
+// 設定や別エンジンへの切り替え後も、実際の処理時点の情報で表示する。
+fn translation_result(
+    cfg: &Config,
+    engine: &str,
+    text: String,
+    badge: Option<String>,
+) -> crate::app_state::results::Translation {
+    let profile = llm_profile_of(cfg, engine);
+    let detail = profile
+        .as_ref()
+        .and_then(|_| cfg.active_profile())
+        .map(|p| format!("{} {}", p.name, p.model_name));
+    crate::app_state::results::Translation {
+        text,
+        engine: engine.into(),
+        profile,
+        detail,
+        badge,
+        heading: None,
+        source_lang: cfg.source_lang.clone(),
+        target_lang: cfg.target_lang.clone(),
+    }
+}
+
 /// OCR結果に統合訳文が含まれていればそのまま表示し、無ければ翻訳ワーカーへ回す
 #[allow(clippy::too_many_arguments)]
 fn dispatch_translation(
@@ -569,9 +590,11 @@ fn dispatch_translation(
             main,
             generation,
             WorkerMsg::Translation {
-                text: decoded,
-                badge: None,
-                heading: Some("パーセントデコード結果".to_string()),
+                result: crate::app_state::results::Translation {
+                    text: decoded,
+                    heading: Some("パーセントデコード結果".into()),
+                    ..Default::default()
+                },
                 ms: 0,
                 recog_id,
             },
@@ -586,9 +609,7 @@ fn dispatch_translation(
             main,
             generation,
             WorkerMsg::Translation {
-                text: tr.clone(),
-                badge: Some("LLM統合".into()),
-                heading: None,
+                result: translation_result(&cfg, "llm", tr.clone(), Some("LLM統合".into())),
                 ms: tms,
                 recog_id,
             },
@@ -1085,9 +1106,11 @@ fn translate(
             main,
             generation,
             WorkerMsg::Translation {
-                text: decoded,
-                badge: None,
-                heading: Some("パーセントデコード結果".to_string()),
+                result: crate::app_state::results::Translation {
+                    text: decoded,
+                    heading: Some("パーセントデコード結果".into()),
+                    ..Default::default()
+                },
                 ms: 0,
                 recog_id,
             },
@@ -1136,9 +1159,7 @@ fn translate(
                     main,
                     generation,
                     WorkerMsg::Translation {
-                        text: t.text,
-                        badge: t.badge,
-                        heading: None,
+                        result: translation_result(&cfg, &t.engine, t.text, t.badge),
                         ms,
                         recog_id,
                     },

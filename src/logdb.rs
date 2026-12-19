@@ -962,14 +962,38 @@ pub fn update_recog_text(recog_id: i64, new_text: &str) {
 }
 
 /// 翻訳結果テキストを上書き修正する (SPECv0.4: オーバーレイインライン編集用)。
-/// 最新の(一番 ts_ms が新しい)翻訳結果を更新する。
-pub fn update_trans_text(recog_id: i64, new_text: &str) {
+/// 表示中の成功結果に一致する行だけを編集する。キャッシュのみで該当行がない場合は記録しない。
+pub fn update_trans_text(
+    recog_id: i64,
+    view: &crate::app_state::results::Translation,
+    new_text: &str,
+) {
     with_conn((), |guard| {
-        let _ = guard.execute(
-            "UPDATE translations SET translated_text = ?1 WHERE recognition_id = ?2 AND ts_ms = (SELECT MAX(ts_ms) FROM translations WHERE recognition_id = ?2)",
-            rusqlite::params![new_text, recog_id],
-        );
+        let _ = update_matching_translation(guard, recog_id, view, new_text);
     });
+}
+
+fn update_matching_translation(
+    db: &Connection,
+    recog_id: i64,
+    view: &crate::app_state::results::Translation,
+    new_text: &str,
+) -> rusqlite::Result<usize> {
+    db.execute(
+        "UPDATE translations SET translated_text = ?1 WHERE id = (
+            SELECT id FROM translations WHERE recognition_id = ?2 AND success = 1
+            AND engine = ?3 AND llm_profile IS ?4 AND translated_text = ?5
+            AND source_lang = ?6 AND target_lang = ?7 ORDER BY ts_ms DESC, id DESC LIMIT 1)",
+        rusqlite::params![
+            new_text,
+            recog_id,
+            view.engine,
+            view.profile,
+            view.text,
+            view.source_lang,
+            view.target_lang
+        ],
+    )
 }
 
 /// 解説テキストを上書き修正する (SPECv0.4: オーバーレイインライン編集用)。
@@ -986,6 +1010,45 @@ pub fn update_explain_text(recog_id: i64, new_text: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn edit_restored_translation_only() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "CREATE TABLE translations(id INTEGER PRIMARY KEY, recognition_id, success,
+                engine, llm_profile, translated_text, source_lang, target_lang, ts_ms);
+             INSERT INTO translations VALUES
+                (1, 8, 1, 'llm', 'A', '旧訳', 'en', 'ja', 1),
+                (2, 8, 1, 'llm', 'B', '旧訳', 'en', 'ja', 2),
+                (3, 8, 0, 'llm', 'A', NULL, 'en', 'ja', 3);",
+        )
+        .unwrap();
+        let view = crate::app_state::results::Translation {
+            text: "旧訳".into(),
+            engine: "llm".into(),
+            profile: Some("A".into()),
+            source_lang: "en".into(),
+            target_lang: "ja".into(),
+            ..Default::default()
+        };
+        assert_eq!(
+            update_matching_translation(&db, 8, &view, "編集").unwrap(),
+            1
+        );
+        assert_eq!(
+            update_matching_translation(&db, 8, &view, "再編集").unwrap(),
+            0
+        );
+        let mut query = db
+            .prepare("SELECT translated_text FROM translations ORDER BY id")
+            .unwrap();
+        let rows = query
+            .query_map([], |r| r.get::<_, Option<String>>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(rows, [Some("編集".into()), Some("旧訳".into()), None]);
+    }
 
     // FOCUSTRANSLATOR_DATA_DIR で隔離した環境でのみ動く。1プロセス1DBのため単一テストに集約。
     #[test]

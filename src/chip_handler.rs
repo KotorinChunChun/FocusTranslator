@@ -47,7 +47,7 @@ fn help_dialog_text(boss_guard: bool) -> (String, String) {
 fn prompt_ctx_from_app(original: &str) -> crate::config::PromptContext {
     with_app(|app| crate::config::PromptContext {
         original_text: original.to_string(),
-        translated_text: app.translation.clone().unwrap_or_default(),
+        translated_text: app.results.text().unwrap_or_default().into(),
         app_title: app.app_title.clone(),
         app_exe: app.app_exe.clone(),
         uia_path: app.uia_path.clone(),
@@ -57,11 +57,7 @@ fn prompt_ctx_from_app(original: &str) -> crate::config::PromptContext {
         } else {
             app.cur_ocr.clone()
         },
-        tr_engine: if app.translation.is_some() && app.translation_heading.is_none() {
-            app.cur_tr.clone()
-        } else {
-            String::new()
-        },
+        tr_engine: app.results.engine().into(),
     })
     .unwrap_or_default()
 }
@@ -79,11 +75,10 @@ fn adopt_text_and_retranslate(text: String, cur_tr: String, recog_id: Option<i64
         app.generation += 1;
         app.mode = Mode::Pinned;
         app.source = text.clone();
-        app.translation_heading = None;
+        app.results.clear();
         app.via_uia = true;
         // 翻訳ブロックを消さず「翻訳中」を出すためのフラグ (SPECv0.5.4 §6)
         app.tr_pending = true;
-        app.translation = None;
         let engine_name = engine::tr_display_name(&app.cur_tr, &app.cfg);
         app.status = Some(format!("{} で翻訳中…", engine_name));
         app.busy = true;
@@ -114,8 +109,7 @@ fn begin_fresh_session(status: &str) -> Option<(u64, String, isize, (i32, i32))>
         app.mode = Mode::Pinned;
         // 対象アプリ・UIA・選択・保持画像・ログIDをすべて破棄する
         app.source.clear();
-        app.translation = None;
-        app.translation_heading = None;
+        app.results.clear();
         app.badge = None;
         app.error_only = false;
         app.app_title = String::new();
@@ -251,7 +245,7 @@ fn commit_edited_image(
             // 再認識→再翻訳のため両ブロックを処理中表示にする (SPECv0.5.4 §6)
             app.ocr_pending = true;
             app.tr_pending = true;
-            app.translation_heading = None;
+            app.results.clear();
             app.status = Some("再認識中…".into());
             app.busy = true;
             sync_overlay(app);
@@ -335,6 +329,7 @@ fn forbidden_while_editing(id: usize) -> bool {
                 | overlay::CHIP_SWAP_LANG
                 | overlay::CHIP_EDIT_SRC
                 | overlay::CHIP_EDIT_TR
+                | overlay::CHIP_TOGGLE_TR
                 | overlay::CHIP_EDIT_EXP
                 | overlay::CHIP_SELECTED_TEXT
         )
@@ -520,6 +515,18 @@ pub fn handle_chip(id: usize) {
             chip_edit_source(c);
             return;
         }
+        overlay::CHIP_TOGGLE_TR => {
+            with_app(|app| {
+                if !app.busy && app.results.toggle() {
+                    app.mode = Mode::Pinned;
+                    app.copy_notice = None;
+                    app.status = None;
+                    app.badge = app.results.current.as_ref().and_then(|r| r.badge.clone());
+                    sync_overlay(app);
+                }
+            });
+            return;
+        }
         overlay::CHIP_EDIT_TR => {
             chip_edit_translation(c.recog_id);
             return;
@@ -621,8 +628,7 @@ fn chip_edit_source(c: ChipCtx) {
         let new_gen = with_app(|app| {
             app.source = new_text.clone();
             app.tr_pending = true;
-            app.translation = None;
-            app.translation_heading = None;
+            app.results.clear();
             // 読み取り結果(原文)が変わったので解説も破棄する (再度開けば同一なら復元される)
             app.explanation = None;
             app.explain_profile = String::new();
@@ -653,22 +659,36 @@ fn chip_edit_source(c: ChipCtx) {
 
 /// 翻訳結果の編集ダイアログ (CHIP_EDIT_TR): 確定した訳文をDB・Appへ反映する
 fn chip_edit_translation(recog_id: Option<i64>) {
-    let (hwnd, text) =
-        with_app(|app| (app.overlay, app.translation.clone().unwrap_or_default())).unwrap();
-    if let Some(new_text) = crate::input_dialog::show(hwnd, "翻訳結果を編集", &text) {
-        let prev_tr = with_app(|app| app.translation.clone())
-            .flatten()
-            .unwrap_or_default();
-        if !new_text.is_empty() && new_text != prev_tr {
-            if let Some(rid) = recog_id {
-                crate::logdb::update_trans_text(rid, &new_text);
+    let Some((hwnd, generation, text)) = with_app(|app| {
+        (
+            app.overlay,
+            app.generation,
+            app.results.text().unwrap_or_default().to_owned(),
+        )
+    }) else {
+        return;
+    };
+    if let Some(new_text) = crate::input_dialog::show(hwnd, "翻訳結果を編集", &text)
+        && !new_text.trim().is_empty()
+        && new_text != text
+    {
+        with_app(|app| {
+            if app.generation != generation {
+                return;
             }
-            with_app(|app| {
-                app.translation = Some(new_text);
-                app.mode = Mode::Pinned;
-                sync_overlay(app);
-            });
-        }
+            let Some(view) = app.results.current.as_mut() else {
+                return;
+            };
+            if view.text != text {
+                return;
+            }
+            if let Some(rid) = recog_id {
+                crate::logdb::update_trans_text(rid, view, &new_text);
+            }
+            view.text = new_text;
+            app.mode = Mode::Pinned;
+            sync_overlay(app);
+        });
     }
 }
 
@@ -704,8 +724,7 @@ fn chip_swap_lang(c: ChipCtx) {
         app.generation += 1;
         app.mode = Mode::Pinned;
         app.tr_pending = true;
-        app.translation = None;
-        app.translation_heading = None;
+        app.results.clear();
         let engine_name = engine::tr_display_name(&app.cur_tr, &app.cfg);
         app.status = Some(format!("{} で翻訳中…", engine_name));
         app.busy = true;
@@ -961,7 +980,7 @@ fn switch_ocr_engine(id: usize, c: ChipCtx) {
         // 再認識→再翻訳のため両ブロックを処理中表示にする (SPECv0.5.4 §6)
         app.ocr_pending = true;
         app.tr_pending = true;
-        app.translation_heading = None;
+        app.results.clear();
         app.status = Some("再認識中…".into());
         app.busy = true;
         sync_overlay(app);
@@ -1015,9 +1034,8 @@ fn switch_tr_engine(id: usize, c: ChipCtx) {
         app.cfg.save();
         let engine_name = engine::tr_display_name(&app.cur_tr, &app.cfg);
         app.status = Some(format!("{} で翻訳中…", engine_name));
+        app.copy_notice = None;
         app.tr_pending = true;
-        app.translation = None;
-        app.translation_heading = None;
         app.busy = true;
         sync_overlay(app);
         app.generation

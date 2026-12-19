@@ -54,6 +54,7 @@ pub const CHIP_SWAP_LANG: usize = 110;
 pub const CHIP_OPEN_LOG: usize = 111;
 /// 使い方を表示
 pub const CHIP_HELP: usize = 129;
+pub const CHIP_TOGGLE_TR: usize = 130;
 /// UIAパスノードのボタンID基点(祖先ノード最大5 + 子孫連結ノード1の範囲を確保)
 pub const CHIP_UIA_NODE_BASE: usize = 200;
 /// 画像編集(SPECv0.4 §1-§4追補): 矩形/投げ輪/選択解除/選択範囲を残す/選択範囲を消す/
@@ -172,6 +173,7 @@ pub struct OverlayContent {
     pub anchor: (i32, i32),
     pub source: String,
     pub translation: Option<String>,
+    pub toggle_label: Option<&'static str>,
     /// 通常の翻訳結果と異なる見出し。設定時は翻訳エンジンを未選択表示にする。
     pub translation_heading: Option<String>,
     pub status: Option<String>,

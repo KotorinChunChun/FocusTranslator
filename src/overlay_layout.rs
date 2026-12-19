@@ -8,7 +8,7 @@ use crate::overlay::{
     CHIP_EDIT_LASSO, CHIP_EDIT_RECT, CHIP_EDIT_RESET, CHIP_EDIT_RESTORE_FULL, CHIP_EDIT_SRC,
     CHIP_EDIT_TR, CHIP_EDIT_UNDO, CHIP_EXPLAIN, CHIP_EXPLAIN_BASE, CHIP_HELP, CHIP_IMAGE,
     CHIP_OCR_BASE, CHIP_OPEN_LOG, CHIP_PIN, CHIP_SELECTED_TEXT, CHIP_SETTINGS, CHIP_SWAP_LANG,
-    CHIP_TR_BASE, CHIP_UIA_NODE_BASE, EditTool, OverlayContent,
+    CHIP_TOGGLE_TR, CHIP_TR_BASE, CHIP_UIA_NODE_BASE, EditTool, OverlayContent,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -327,21 +327,6 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                            chips: &[(&str, usize, bool)],
                            need_w: &mut i32|
          -> i32 {
-            let (hw, hh) = measure(hdc, text, FONT_HEADING, false, MAXW);
-            items.push(Item::Text {
-                rect: RECT {
-                    left: PAD,
-                    top: y,
-                    right: PAD + hw + 4,
-                    bottom: y + hh,
-                },
-                text: text.to_string(),
-                size: FONT_HEADING,
-                color,
-                bold: false,
-                mono: false,
-            });
-
             // チップ全体の幅を計算
             let mut chips_w = 0;
             let mut chip_sizes = Vec::new();
@@ -351,6 +336,27 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 chip_sizes.push(w);
                 chips_w += w + 6;
             }
+
+            // 長いモデル名でも切り替え・コピー・編集のボタンに重ねない。
+            let (title, hw, hh) = if chips.iter().any(|(_, id, _)| *id == CHIP_COPY_TR) {
+                ellipsize_single_line(hdc, text, FONT_HEADING, false, (MAXW - chips_w - 8).max(0))
+            } else {
+                let (w, h) = measure(hdc, text, FONT_HEADING, false, MAXW);
+                (text.to_string(), w, h)
+            };
+            items.push(Item::Text {
+                rect: RECT {
+                    left: PAD,
+                    top: y,
+                    right: PAD + hw + 4,
+                    bottom: y + hh,
+                },
+                text: title,
+                size: FONT_HEADING,
+                color,
+                bold: false,
+                mono: false,
+            });
 
             // 右端(MAXW + PAD)から逆算して配置
             let mut x = MAXW + PAD - chips_w;
@@ -777,7 +783,12 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
 
         // 【翻訳結果】またはステータス: コピーは左端、言語反転は右端(後で配置)。
         // 翻訳中もブロックを消さず「翻訳中…」を出す (SPECv0.5.4 §6)。
-        let translation_body: Option<String> = if content.tr_pending {
+        let waiting = content.tr_pending
+            && content
+                .translation
+                .as_deref()
+                .is_none_or(|text| text.trim().is_empty());
+        let translation_body: Option<String> = if waiting {
             Some("翻訳中…".to_string())
         } else {
             content.translation.clone()
@@ -801,12 +812,19 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             } else {
                 format!("【翻訳結果 ({})】", engine::tr_label(&content.cur_tr))
             };
+            let mut actions = vec![
+                ("📋", CHIP_COPY_TR, !t.trim().is_empty()),
+                ("✏️", CHIP_EDIT_TR, true),
+            ];
+            if let Some(label) = content.toggle_label {
+                actions.push((label, CHIP_TOGGLE_TR, true));
+            }
             let hh = heading_row(
                 &mut items,
                 y,
                 &heading,
                 thm.accent_tr,
-                &[("📋", CHIP_COPY_TR, !t.trim().is_empty()), ("✏️", CHIP_EDIT_TR, true)],
+                &actions,
                 &mut need_w,
             );
             y += hh + 4;
@@ -823,11 +841,7 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 rect,
                 text: t.clone(),
                 size: FONT_BODY,
-                color: if content.tr_pending {
-                    thm.status
-                } else {
-                    thm.text
-                },
+                color: if waiting { thm.status } else { thm.text },
                 bold: false,
                 mono: false,
             });
@@ -1096,6 +1110,7 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                                 | CHIP_SWAP_LANG
                                 | CHIP_EDIT_SRC
                                 | CHIP_EDIT_TR
+                                | CHIP_TOGGLE_TR
                                 | CHIP_EDIT_EXP
                                 | CHIP_SELECTED_TEXT
                         )

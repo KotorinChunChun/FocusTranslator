@@ -57,6 +57,8 @@ pub enum Mode {
     Pinned,
 }
 
+pub(crate) mod results;
+
 pub struct App {
     pub cfg: Config,
     pub instance: HINSTANCE,
@@ -71,9 +73,7 @@ pub struct App {
     /// サイクル開始時の対象ウィンドウ(再OCR用)
     pub target: isize,
     pub source: String,
-    pub translation: Option<String>,
-    /// 通常の翻訳以外の変換結果に使う見出し。None のときは翻訳エンジン名を表示する。
-    pub translation_heading: Option<String>,
+    pub results: results::Results,
     pub status: Option<String>,
     pub badge: Option<String>,
     pub copy_notice: Option<(String, std::time::Instant)>,
@@ -205,8 +205,7 @@ pub fn init(cfg: Config, instance: HINSTANCE, main: HWND, overlay: HWND) {
             origin: POINT::default(),
             target: 0,
             source: String::new(),
-            translation: None,
-            translation_heading: None,
+            results: results::Results::default(),
             status: None,
             badge: None,
             copy_notice: None,
@@ -552,6 +551,8 @@ fn start_cycle_params(app: &mut App) -> Option<(u64, i32, i32, isize, Config, is
     };
     app.generation += 1;
     app.mode = Mode::Recognizing;
+    app.results.clear();
+    app.copy_notice = None;
     app.origin = pt;
     app.target = target;
     // 既定値の適用はこの右Ctrl起動時のみ。現在エンジン/プロファイルを既定へリセットしてから
@@ -574,8 +575,7 @@ pub fn close_overlay(app: &mut App) {
     app.mode = Mode::Idle;
     app.generation += 1;
     app.source.clear();
-    app.translation = None;
-    app.translation_heading = None;
+    app.results.clear();
     app.status = None;
     app.badge = None;
     app.copy_notice = None;
@@ -616,7 +616,7 @@ fn autoload_cached_explanation(app: &mut App) {
     }
     let pc = crate::config::PromptContext {
         original_text: app.source.clone(),
-        translated_text: app.translation.clone().unwrap_or_default(),
+        translated_text: app.results.text().unwrap_or_default().into(),
         app_title: app.app_title.clone(),
         app_exe: app.app_exe.clone(),
         uia_path: app.uia_path.clone(),
@@ -626,11 +626,7 @@ fn autoload_cached_explanation(app: &mut App) {
         } else {
             app.cur_ocr.clone()
         },
-        tr_engine: if app.translation.is_some() && app.translation_heading.is_none() {
-            app.cur_tr.clone()
-        } else {
-            String::new()
-        },
+        tr_engine: app.results.engine().into(),
     };
     let Some(prompt) = crate::worker::build_explain_prompt_for(&app.cfg, &profile, &pc) else {
         return;
@@ -668,13 +664,9 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 } = *src;
                 // OCR結果が届いたので読み取り中表示を解除する (SPECv0.5.4 §6)
                 app.ocr_pending = false;
-                if !app.error_only && app.status.is_none() && !text.is_empty() && text == app.source
-                {
-                    return;
-                }
                 app.copy_notice = None;
                 app.source = text;
-                app.translation_heading = None;
+                app.results.clear();
                 app.via_uia = method == "UIA";
                 // クリップボードのテキスト取り込みはOCRを経ていない (SPECv0.5.4 §20)
                 app.via_clipboard = method == "clipboard";
@@ -725,18 +717,19 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 sync_overlay(app);
             }
             worker::WorkerMsg::Translation {
-                text,
-                badge,
-                heading,
+                result,
                 ms,
                 recog_id,
             } => {
                 app.tr_pending = false;
-                app.translation = Some(text);
-                app.translation_heading = heading;
+                if !app.results.accept(result) {
+                    app.status = Some("訳文を取得できませんでした".into());
+                    sync_overlay(app);
+                    return;
+                }
                 app.status = None;
                 app.error_only = false;
-                app.badge = badge;
+                app.badge = app.results.current.as_ref().and_then(|r| r.badge.clone());
                 app.recog_id = recog_id;
                 // 同一アプリ・同一テキストの解説がDBにあれば、クリック不要で自動表示する
                 // (SPECv0.5.4 §2)。API呼び出しは行わない。
@@ -746,18 +739,13 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
             }
             worker::WorkerMsg::TranslationSkipped { msg } => {
                 app.tr_pending = false;
-                app.translation = None;
-                app.translation_heading = None;
                 app.status = Some(msg);
                 app.error_only = false;
                 sync_overlay(app);
             }
             worker::WorkerMsg::TranslationFailed { msg } => {
                 app.tr_pending = false;
-                // 見出し・エンジン切替チップは残したいので translation を None にはしない。
-                // 本文だけ空にし、エラー内容はシステムメッセージ行 (status) へ出す。
-                app.translation = Some(String::new());
-                app.translation_heading = None;
+                app.results.failed();
                 app.status = Some(msg);
                 sync_overlay(app);
             }
@@ -772,8 +760,7 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 if clear_source {
                     // OCRエンジン切替・画像編集後の再認識失敗: 古い認識結果を残さず消す
                     app.source.clear();
-                    app.translation = None;
-                    app.translation_heading = None;
+                    app.results.clear();
                     app.status = Some(msg);
                     app.error_only = false;
                 } else if !app.source.is_empty() || app.last_img.is_some() {
@@ -783,8 +770,7 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                     app.status = Some(msg);
                     app.error_only = false;
                 } else {
-                    app.translation = None;
-                    app.translation_heading = None;
+                    app.results.clear();
                     app.status = Some(msg);
                     app.anchor = anchor;
                     app.error_only = true;
@@ -830,6 +816,8 @@ pub fn handle_region(rect: RECT) {
         overlay::hide(app.overlay);
         app.generation += 1;
         app.mode = Mode::Recognizing;
+        app.results.clear();
+        app.copy_notice = None;
         app.origin = center;
         app.target = target;
         // 範囲指定も起動経路なので、既定エンジン/プロファイルをこの時点で適用する。
@@ -916,13 +904,15 @@ pub fn sync_overlay(app: &mut App) {
         .collect();
     let explain_labels = explain_keys.clone();
     let explain_enabled = vec![true; explain_keys.len()];
+    let shown = app.results.current.as_ref().filter(|r| !r.text.is_empty());
     let content = OverlayContent {
         main_hwnd: app.main.0 as isize,
         boss_guard: app.cfg.boss_guard,
         anchor: app.anchor,
         source: app.source.clone(),
-        translation: app.translation.clone(),
-        translation_heading: app.translation_heading.clone(),
+        translation: app.results.text().map(str::to_owned),
+        translation_heading: shown.and_then(|r| r.heading.clone()),
+        toggle_label: app.results.toggle_label(),
         status: app
             .copy_notice
             .as_ref()
@@ -931,10 +921,12 @@ pub fn sync_overlay(app: &mut App) {
         badge: app.badge.clone(),
         pinned: app.mode == Mode::Pinned,
         cur_ocr: app.cur_ocr.clone(),
-        cur_tr: app.cur_tr.clone(),
+        cur_tr: shown.map_or_else(|| app.cur_tr.clone(), |r| r.engine.clone()),
         source_lang: app.cfg.source_lang.clone(),
         target_lang: app.cfg.target_lang.clone(),
-        tr_engine_detail: if app.cur_tr == "llm" {
+        tr_engine_detail: if let Some(r) = shown {
+            r.detail.clone()
+        } else if app.cur_tr == "llm" {
             app.cfg
                 .active_profile()
                 .map(|p| format!("{} {}", p.name, p.model_name))
@@ -959,8 +951,8 @@ pub fn sync_overlay(app: &mut App) {
         tr_keys,
         tr_labels,
         tr_enabled,
-        cur_tr_chip_key: if app.translation_heading.is_some() {
-            String::new()
+        cur_tr_chip_key: if let Some(r) = shown {
+            r.profile.clone().unwrap_or_else(|| r.engine.clone())
         } else if app.cur_tr == "llm" {
             app.cfg.active_api_profile.clone()
         } else {
