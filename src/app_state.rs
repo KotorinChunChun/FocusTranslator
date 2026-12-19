@@ -76,6 +76,7 @@ pub struct App {
     pub translation_heading: Option<String>,
     pub status: Option<String>,
     pub badge: Option<String>,
+    pub copy_notice: Option<(String, std::time::Instant)>,
     pub cur_ocr: String,
     pub cur_tr: String,
     pub last_img: Option<Arc<capture::Captured>>,
@@ -208,6 +209,7 @@ pub fn init(cfg: Config, instance: HINSTANCE, main: HWND, overlay: HWND) {
             translation_heading: None,
             status: None,
             badge: None,
+            copy_notice: None,
             cur_ocr,
             cur_tr,
             last_img: None,
@@ -425,6 +427,12 @@ pub fn tick() {
     tick_edit_undo_hotkey();
     let shortcut_armed = crate::text_capture::shortcut_armed();
     let action = with_app(|app| {
+        if let Some((_, since)) = &app.copy_notice
+            && since.elapsed().as_secs() >= 2
+        {
+            app.copy_notice = None;
+            sync_overlay(app);
+        }
         let held = crate::text_capture::hold_is_down(&app.cfg, Action::Translate);
         app.wait_for_hold_release = crate::text_capture::translation_keys_still_held(&app.cfg)
             && (shortcut_armed || app.wait_for_hold_release);
@@ -570,6 +578,7 @@ pub fn close_overlay(app: &mut App) {
     app.translation_heading = None;
     app.status = None;
     app.badge = None;
+    app.copy_notice = None;
     app.error_only = false;
     app.last_img = None;
     app.last_focus = crate::ocr::Focus::All;
@@ -663,6 +672,7 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 {
                     return;
                 }
+                app.copy_notice = None;
                 app.source = text;
                 app.translation_heading = None;
                 app.via_uia = method == "UIA";
@@ -913,7 +923,11 @@ pub fn sync_overlay(app: &mut App) {
         source: app.source.clone(),
         translation: app.translation.clone(),
         translation_heading: app.translation_heading.clone(),
-        status: app.status.clone(),
+        status: app
+            .copy_notice
+            .as_ref()
+            .map(|(msg, _)| msg.clone())
+            .or_else(|| app.status.clone()),
         badge: app.badge.clone(),
         pinned: app.mode == Mode::Pinned,
         cur_ocr: app.cur_ocr.clone(),

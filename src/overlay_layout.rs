@@ -806,7 +806,7 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 y,
                 &heading,
                 thm.accent_tr,
-                &[("📋", CHIP_COPY_TR, true), ("✏️", CHIP_EDIT_TR, true)],
+                &[("📋", CHIP_COPY_TR, !t.trim().is_empty()), ("✏️", CHIP_EDIT_TR, true)],
                 &mut need_w,
             );
             y += hh + 4;

@@ -374,31 +374,19 @@ pub fn handle_chip(id: usize) {
                 .flatten()
                 .unwrap_or_default();
             if !text.is_empty() {
-                util::set_clipboard_text(main_hwnd(), &text);
-                with_app(|app| {
-                    app.badge = Some("解説をコピーしました".into());
-                    sync_overlay(app);
-                });
+                copy_with_feedback("解説", &text);
             }
         }
         overlay::CHIP_COPY_SRC => {
             let (src, _) = overlay::current_text();
             if !src.is_empty() {
-                util::set_clipboard_text(main_hwnd(), &src);
-                with_app(|app| {
-                    app.badge = Some("原文をコピーしました".into());
-                    sync_overlay(app);
-                });
+                copy_with_feedback("原文", &src);
             }
         }
         overlay::CHIP_COPY_TR => {
             let (_, tr) = overlay::current_text();
             if let Some(t) = tr {
-                util::set_clipboard_text(main_hwnd(), &t);
-                with_app(|app| {
-                    app.badge = Some("訳文をコピーしました".into());
-                    sync_overlay(app);
-                });
+                copy_with_feedback("訳文", &t);
             }
         }
         overlay::CHIP_COPY_INFO => {
@@ -412,11 +400,7 @@ pub fn handle_chip(id: usize) {
                 text.push_str(&path);
             }
             if !text.is_empty() {
-                util::set_clipboard_text(main_hwnd(), &text);
-                with_app(|app| {
-                    app.badge = Some("対象情報をコピーしました".into());
-                    sync_overlay(app);
-                });
+                copy_with_feedback("対象情報", &text);
             }
         }
         overlay::CHIP_COPY_UIA_JSON => {
@@ -429,11 +413,7 @@ pub fn handle_chip(id: usize) {
                     .ok()
                     .and_then(|v| serde_json::to_string_pretty(&v).ok())
                     .unwrap_or(json);
-                util::set_clipboard_text(main_hwnd(), &pretty);
-                with_app(|app| {
-                    app.badge = Some("UIAノード詳細をコピーしました".into());
-                    sync_overlay(app);
-                });
+                copy_with_feedback("UIAノード詳細", &pretty);
             }
         }
         overlay::CHIP_CLOSE => {
@@ -1111,6 +1091,55 @@ fn ensure_consent_profile(profile_name: &str, with_image: bool, cfg: &Config) ->
         return true;
     }
     ensure_consent_send(!cfg.consent_text, with_image && !cfg.consent_image, cfg)
+}
+
+fn copy_message(label: &str, text: &str, write: impl FnOnce(&str) -> bool) -> Option<String> {
+    if text.trim().is_empty() {
+        return None;
+    }
+    Some(if write(text) {
+        format!("{label}をコピーしました")
+    } else {
+        "コピーできませんでした".into()
+    })
+}
+
+fn copy_with_feedback(label: &str, text: &str) {
+    if let Some(message) = copy_message(label, text, |t| util::set_clipboard_text(main_hwnd(), t)) {
+        with_app(|app| {
+            app.copy_notice = Some((message, std::time::Instant::now()));
+            sync_overlay(app);
+        });
+    }
+}
+
+#[cfg(test)]
+mod copy_tests {
+    use super::copy_message;
+
+    #[test]
+    fn preserves_original_spacing_on_success() {
+        let result = copy_message("訳文", "  設定\n", |s| {
+            assert_eq!(s, "  設定\n");
+            true
+        });
+        assert_eq!(result.as_deref(), Some("訳文をコピーしました"));
+    }
+
+    #[test]
+    fn busy_clipboard_never_reports_success() {
+        for label in ["原文", "訳文", "解説", "対象情報", "UIAノード詳細"] {
+            let result = copy_message(label, "sample", |_| false);
+            assert_eq!(result.as_deref(), Some("コピーできませんでした"));
+        }
+    }
+
+    #[test]
+    fn empty_translation_never_touches_clipboard() {
+        for text in ["", " \n\t"] {
+            assert_eq!(copy_message("訳文", text, |_| panic!()), None);
+        }
+    }
 }
 
 #[cfg(test)]
