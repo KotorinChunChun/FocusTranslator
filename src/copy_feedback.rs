@@ -34,8 +34,8 @@ impl Feedback {
 
     fn accent(self) -> COLORREF {
         match self {
-            Self::Copied(_) => COLORREF(0x00BA_AA_40),
-            Self::NoTarget | Self::Failed => COLORREF(0x0048_B2_F0),
+            Self::Copied(_) => COLORREF(0x00BA_AA40),
+            Self::NoTarget | Self::Failed => COLORREF(0x0048_B2F0),
         }
     }
 }

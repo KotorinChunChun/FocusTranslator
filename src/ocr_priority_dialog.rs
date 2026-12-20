@@ -171,7 +171,7 @@ fn enumerate_running_apps() -> Vec<(String, String)> {
                 .iter()
                 .any(|e| e.eq_ignore_ascii_case(exe))
     });
-    list.sort_by(|a, b| a.1.to_ascii_lowercase().cmp(&b.1.to_ascii_lowercase()));
+    list.sort_by_key(|a| a.1.to_ascii_lowercase());
     list
 }
 

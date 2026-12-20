@@ -212,7 +212,12 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                 STATE.with(|s| {
                     if let Some(drag) = s.borrow().as_ref().and_then(|st| st.drag.as_ref()) {
                         let [left, top, right, bottom] = drag.bounds();
-                        let r = RECT { left, top, right, bottom };
+                        let r = RECT {
+                            left,
+                            top,
+                            right,
+                            bottom,
+                        };
                         let sel = CreateSolidBrush(COLORREF(0x00E0B060));
                         FrameRect(hdc, &r, sel);
                         let inner = RECT {

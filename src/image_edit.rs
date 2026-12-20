@@ -120,11 +120,8 @@ pub fn lasso_crop(img: &Captured, pts: &[(i32, i32)]) -> Option<Captured> {
             n += 1;
         }
     }
-    let fill = if n > 0 {
-        [(sb / n) as u8, (sg / n) as u8, (sr / n) as u8, 255]
-    } else {
-        [255, 255, 255, 255]
-    };
+    let [b, g, r] = [sb, sg, sr].map(|sum| sum.checked_div(n).unwrap_or(255) as u8);
+    let fill = [b, g, r, 255];
 
     for (i, is_out) in outside.iter().enumerate() {
         if *is_out {
@@ -205,11 +202,8 @@ pub fn erase_selection(img: &Captured, sel: &Selection) -> Option<Captured> {
             }
         }
     }
-    let fill = if n > 0 {
-        [(sb / n) as u8, (sg / n) as u8, (sr / n) as u8, 255]
-    } else {
-        [255, 255, 255, 255]
-    };
+    let [b, g, r] = [sb, sg, sr].map(|sum| sum.checked_div(n).unwrap_or(255) as u8);
+    let fill = [b, g, r, 255];
 
     let mut out = img.clone();
     for (i, is_in) in inside.iter().enumerate() {

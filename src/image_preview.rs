@@ -421,7 +421,7 @@ fn copy_to_clipboard(h: HWND) {
     let Some((width, height, mut bgra)) = IMG.with(|c| c.borrow().clone()) else {
         return;
     };
-    for pixel in bgra.chunks_exact_mut(4) {
+    for pixel in bgra.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     let image = crate::capture::Captured {

@@ -162,7 +162,12 @@ pub fn encode_clipboard_dib(image: &crate::capture::Captured) -> Option<Vec<u8>>
         .rev()
         .zip(result[header_size..].chunks_exact_mut(stride))
     {
-        for (pixel, output) in src.chunks_exact(4).zip(dst.chunks_exact_mut(3)) {
+        for (pixel, output) in src
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst.as_chunks_mut::<3>().0)
+        {
             output.copy_from_slice(&pixel[..3]);
         }
     }
@@ -249,7 +254,9 @@ pub fn get_clipboard_text(hwnd: HWND) -> Option<String> {
             }
             let bytes = clipboard_bytes(CF_UNICODETEXT)?;
             let units: Vec<u16> = bytes
-                .chunks_exact(2)
+                .as_chunks::<2>()
+                .0
+                .iter()
                 .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
                 .take_while(|unit| *unit != 0)
                 .collect();

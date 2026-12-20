@@ -113,11 +113,11 @@ fn recognize_ocr(
                 },
             });
         }
-        if let Some(bounds) = bounds {
-            if selection.is_some() || contains(&bounds, point) {
-                texts.push(text);
-                rects.push(bounds);
-            }
+        if let Some(bounds) = bounds
+            && (selection.is_some() || contains(&bounds, point))
+        {
+            texts.push(text);
+            rects.push(bounds);
         }
     }
     if texts.is_empty() {
