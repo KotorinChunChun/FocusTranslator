@@ -570,6 +570,23 @@ fn translation_result(
     }
 }
 
+/// OCRの統合訳と通常の翻訳で同じ判定を使う。展開結果を再度デコードしない。
+fn decoded_result(text: &str) -> Option<crate::app_state::results::Translation> {
+    let (text, heading) = if let Some(decoded) = crate::translate::decode_unicode_escapes(text) {
+        (decoded, "Unicodeデコード結果")
+    } else {
+        (
+            crate::translate::decode_percent_encoded(text)?,
+            "パーセントデコード結果",
+        )
+    };
+    Some(crate::app_state::results::Translation {
+        text,
+        heading: Some(heading.into()),
+        ..Default::default()
+    })
+}
+
 /// OCR結果に統合訳文が含まれていればそのまま表示し、無ければ翻訳ワーカーへ回す
 #[allow(clippy::too_many_arguments)]
 fn dispatch_translation(
@@ -583,18 +600,12 @@ fn dispatch_translation(
     image: Option<PromptImage>,
     t0: &Instant,
 ) {
-    // OCR+翻訳統合モードで訳文が同時に返っていても、原文がパーセントエンコーディング
-    // ならその訳文は採用せず、通常の翻訳経路と同じデコード結果を表示する。
-    if let Some(decoded) = crate::translate::decode_percent_encoded(&o.text) {
+    if let Some(result) = decoded_result(&o.text) {
         post(
             main,
             generation,
             WorkerMsg::Translation {
-                result: crate::app_state::results::Translation {
-                    text: decoded,
-                    heading: Some("パーセントデコード結果".into()),
-                    ..Default::default()
-                },
+                result,
                 ms: 0,
                 recog_id,
             },
@@ -1100,17 +1111,13 @@ fn translate(
     image: Option<PromptImage>,
     force: bool,
 ) {
-    // パーセントエンコーディングは翻訳より先に処理し、翻訳エンジンや外部APIへ渡さない。
-    if let Some(decoded) = crate::translate::decode_percent_encoded(&text) {
+    // 原文を翻訳エンジンや外部APIへ渡す前にデコードする。
+    if let Some(result) = decoded_result(&text) {
         post(
             main,
             generation,
             WorkerMsg::Translation {
-                result: crate::app_state::results::Translation {
-                    text: decoded,
-                    heading: Some("パーセントデコード結果".into()),
-                    ..Default::default()
-                },
+                result,
                 ms: 0,
                 recog_id,
             },
@@ -1875,6 +1882,22 @@ mod recognition_cli;
 #[cfg(test)]
 mod tests {
     use super::paragraph_from_text;
+
+    #[test]
+    fn デコード結果は専用の見出しでエンジン未選択() {
+        for (input, output, heading) in [
+            (r"\u5f85\u3063\u305f", "待った", "Unicodeデコード結果"),
+            ("%E3%81%82", "あ", "パーセントデコード結果"),
+            (r"\u0025E3%81%82", "%E3%81%82", "Unicodeデコード結果"),
+            ("%5Cu%30%30%34%31", r"\u0041", "パーセントデコード結果"),
+        ] {
+            let result = super::decoded_result(input).unwrap();
+            assert_eq!(result.text, output);
+            assert_eq!(result.heading.as_deref(), Some(heading));
+            assert!(result.engine.is_empty());
+        }
+        assert!(super::decoded_result("Open settings").is_none());
+    }
 
     #[test]
     fn 完全一致で段落を取り出せる() {

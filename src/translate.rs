@@ -21,6 +21,50 @@ const CACHE_MAX: usize = 500;
 /// 単独の `%20` などは通常の文章にも現れうるため対象外とする。
 static PERCENT_ENCODED_RE: OnceLock<Regex> = OnceLock::new();
 
+fn unicode_unit(text: &str) -> Option<u16> {
+    let digits = text.strip_prefix("\\u")?.get(..4)?;
+    if !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    u16::from_str_radix(digits, 16).ok()
+}
+
+/// 1文字分だけ読む。サロゲートは正しいペアでのみ受け付ける。
+fn unicode_escape(text: &str) -> Option<(char, usize)> {
+    let first = unicode_unit(text)?;
+    let (ch, len) = if (0xd800..=0xdbff).contains(&first) {
+        let second = unicode_unit(&text[6..])?;
+        (char::decode_utf16([first, second]).next()?.ok()?, 12)
+    } else {
+        (char::from_u32(first.into())?, 6)
+    };
+    // Win32の文字列を途中で切るNULなどは元の表記で残す。
+    (!ch.is_control() || matches!(ch, '\r' | '\n' | '\t')).then_some((ch, len))
+}
+
+/// 文章中の \uXXXX を一度だけ展開する。二重のバックスラッシュと不正な表記は保持する。
+pub fn decode_unicode_escapes(text: &str) -> Option<String> {
+    let mut decoded = String::new();
+    let mut rest = text;
+    let mut copied = 0;
+    while let Some(pos) = rest.find('\\') {
+        rest = &rest[pos..];
+        if let Some((ch, len)) = unicode_escape(rest) {
+            decoded.push_str(&text[copied..text.len() - rest.len()]);
+            decoded.push(ch);
+            rest = &rest[len..];
+            copied = text.len() - rest.len();
+        } else {
+            rest = rest.strip_prefix(r"\\").unwrap_or(&rest[1..]);
+        }
+    }
+    if copied == 0 {
+        return None;
+    }
+    decoded.push_str(&text[copied..]);
+    Some(decoded)
+}
+
 /// パーセントエンコーディングを含む文字列なら、文字列全体をUTF-8としてデコードする。
 /// 検知条件を満たさない場合や、デコード後が不正なUTF-8になる場合は None を返す。
 pub fn decode_percent_encoded(text: &str) -> Option<String> {
@@ -365,7 +409,43 @@ fn translate_llm(
 
 #[cfg(test)]
 mod tests {
-    use super::{decode_percent_encoded, is_source_lang_text};
+    use super::{decode_percent_encoded, decode_unicode_escapes, is_source_lang_text};
+
+    #[test]
+    fn unicode_単独と連続と混在() {
+        for (input, expected) in [
+            (r"\u5f85\u3063\u305f", "待った"),
+            (r"前\u5F85後", "前待後"),
+            (r#"{"text":"\u0061\uD83D\uDE00"}"#, r#"{"text":"a😀"}"#),
+            (r"\u3042\u000a\u3044", "あ\nい"),
+            (r"\u005cu3042", r"\u3042"),
+            (r"\\u0041\u0042", r"\\u0041B"),
+            (r"\uD800\u0041\uDC00\u0000", r"\uD800A\uDC00\u0000"),
+            (r"\u12い\u0041", r"\u12いA"),
+        ] {
+            assert_eq!(decode_unicode_escapes(input).as_deref(), Some(expected));
+        }
+    }
+
+    #[test]
+    fn unicode_変換対象がなければ通常経路() {
+        for input in [
+            "",
+            "待った",
+            r"C:\users\test",
+            r"\\u0041",
+            r"\u",
+            r"\u123",
+            r"\u+123",
+            r"\u12あ",
+            r"\uD800",
+            r"\uDC00",
+            r"\u0000",
+            "%E3%81%82",
+        ] {
+            assert_eq!(decode_unicode_escapes(input), None, "{input}");
+        }
+    }
 
     #[test]
     fn 連続したパーセントエンコーディングをデコードする() {

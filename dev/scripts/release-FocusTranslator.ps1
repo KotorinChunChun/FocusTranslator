@@ -216,7 +216,7 @@ try {
     Compress-Archive -Path (Join-Path $stagingDir '*') -DestinationPath $zipPath -CompressionLevel Optimal
 
     $isccPath = Find-Iscc
-    $setupBaseName = "focus-translator_$($tagName)_Setup"
+    $setupBaseName = "FocusTranslator-Standalone-$version-Setup"
     $setupPath = Join-Path $publishDir "$setupBaseName.exe"
     if (Test-Path -LiteralPath $setupPath) {
         Remove-Item -LiteralPath $setupPath -Force

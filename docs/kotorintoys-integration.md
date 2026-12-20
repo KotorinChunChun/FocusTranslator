@@ -1,5 +1,14 @@
 # KotorinToysとの連携
 
+## インストーラーの選び方
+
+- KotorinToysから更新するときは、一覧でFocusTranslatorを選びます。KotorinToysが `FocusTranslator-<版>-setup.exe` と配布台帳を照合します。このファイルにKotorinToys本体は含まれません。
+- FocusTranslatorだけを使うときは `FocusTranslator-Standalone-<版>-Setup.exe` を選びます。管理版とは登録先が異なるため、更新時も同じ種類を選んでください。
+
+公開時は管理用のファイル名を維持し、GitHub Releasesの各ファイルの表示名に「KotorinToys管理用」「単体版」と実ファイル名を併記します。
+
+## 起動と終了
+
 KotorinToysのローカル一覧からFocusTranslatorの起動、設定画面の表示、状態確認、終了を操作できます。翻訳と文字認識の操作は[利用説明](../README.md)を参照してください。
 
 設定画面やログビューアーを閉じ、文字認識・翻訳・解説の処理が終わってから本体の終了操作を行ってください。設定画面を閉じても通知領域の常駐は継続します。

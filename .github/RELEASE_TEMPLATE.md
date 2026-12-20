@@ -42,8 +42,9 @@ dev/CHANGE_LOG/v<バージョン>-imp.md の実装内容を、ユーザー向け
 
 ## インストール方法
 
-- 本記事の下部 Assets からzipまたはSetup.exeのお好きな方を導入してください。
-（Windowsと同時に起動させたい場合は、パスが変わりにくい Setup.exeを推奨します）
+- 単体でインストールする場合は、Assets から `FocusTranslator-Standalone-<版>-Setup.exe` を選んでください。ZIP版は展開して使えます。
+- KotorinToysで管理している場合は、一覧から導入・更新してください。`FocusTranslator-<版>-setup.exe` は管理用で、KotorinToys本体は含みません。
+<!-- 公開時は各EXEの表示名にも「単体版」「KotorinToys管理用」と実ファイル名を併記する。 -->
 
 - ダウンロード実績が少ないアプリなので、インストール時はこうなるかもしれません。
 【詳細情報】をクリックすると【実行】ボタンが押せるようになります。

@@ -2,13 +2,13 @@
 ; AppId は旧バージョン (AppName=Focus Translator 時代) からの上書き更新を維持するため固定
 AppId=Focus Translator
 AppName=なにこれ？（Focus Translator）
-AppVersion=0.5.10
+AppVersion=0.5.11
 AppPublisher=Kotorichun
 ; インストール先はパス互換のため内部名のまま
 DefaultDirName={autopf}\Focus Translator
 DefaultGroupName=なにこれ？（Focus Translator）
 OutputDir=Output
-OutputBaseFilename=focus-translator-setup
+OutputBaseFilename=FocusTranslator-Standalone-0.5.11-Setup
 Compression=lzma
 SolidCompression=yes
 ; x64バイナリのため32-bit Windowsを除外し、x64互換環境では64-bitモードで導入する
