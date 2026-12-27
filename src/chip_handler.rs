@@ -242,6 +242,7 @@ fn commit_edited_image(
         with_app(|app| {
             app.last_img = Some(new_img.clone());
             app.last_crop_rect = final_rect;
+            app.live = Default::default();
             app.generation += 1;
             app.mode = Mode::Pinned;
             // 再認識→再翻訳のため両ブロックを処理中表示にする (SPECv0.5.4 §6)

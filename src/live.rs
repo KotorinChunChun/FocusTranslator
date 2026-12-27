@@ -1,7 +1,7 @@
 //! 固定領域の監視。ウィンドウ操作はUI側、取得と推論は別々に直列化する。
 use crate::{
     capture,
-    config::{ApiProfile, ApiType, Config, PromptContext},
+    config::{ApiProfile, ApiType, Config, DisplayOptions, PromptContext},
     ocr,
 };
 use std::{
@@ -70,6 +70,12 @@ impl Target {
             client: origin(h)?,
         })
     }
+    pub fn allowed(&self, cfg: &Config) -> bool {
+        self.valid()
+            && !crate::util::get_app_context(HWND(self.window as _))
+                .0
+                .is_some_and(|e| cfg.is_disabled_app(&e))
+    }
     pub fn valid(&self) -> bool {
         owner(HWND(self.window as _)) == self.pid
     }
@@ -119,6 +125,7 @@ pub enum Event {
 struct Shared {
     revision: AtomicU64,
     events: Mutex<Vec<(u64, Event)>>,
+    display: Mutex<DisplayOptions>,
     main: isize,
 }
 impl Shared {
@@ -127,7 +134,7 @@ impl Shared {
     }
     fn next(&self) -> u64 {
         self.revision
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |v| {
                 (v != 0).then_some(v + 1)
             })
             .map_or(0, |v| v + 1)
@@ -170,10 +177,17 @@ impl Session {
             shared: Arc::new(Shared {
                 revision: AtomicU64::new(1),
                 events: Mutex::default(),
+                display: Mutex::default(),
                 main: main.0 as isize,
             }),
             worker: None,
             inference: None,
+        }
+    }
+    pub fn configure(&self, display: DisplayOptions) {
+        *self.shared.display.lock().unwrap() = display;
+        if let Some(worker) = &self.worker {
+            worker.unpark();
         }
     }
     pub fn take(&self) -> Vec<Event> {
@@ -205,6 +219,14 @@ pub fn profile(cfg: &Config) -> Option<&ApiProfile> {
             && !p.model_name.trim().is_empty()
     })
 }
+pub fn explainer(cfg: &Config) -> Option<&ApiProfile> {
+    // 翻訳専用モデルは指示文も翻訳してしまうため自動解説には使わない。
+    profile(cfg).filter(|p| {
+        let name = p.model_name.to_ascii_lowercase();
+        !(name.contains("plamo") && name.contains("translate"))
+            && !p.explain_prompt.trim().is_empty()
+    })
+}
 // 自動処理では認証情報、プロキシ、転送先やクラウドAPIを使わない。
 fn ask(p: &ApiProfile, prompt: &str) -> Option<String> {
     if !loopback(&p.api_url) {
@@ -219,7 +241,13 @@ fn ask(p: &ApiProfile, prompt: &str) -> Option<String> {
         .timeout_global(Some(Duration::from_secs(30)))
         .build()
         .new_agent();
-    let body = serde_json::json!({"model":p.model_name,"messages":[{"role":"user","content":prompt}],"stream":false});
+    let mut body = serde_json::json!({
+        "model": p.model_name, "messages": [{"role":"user","content":prompt}],
+        "stream":false
+    });
+    if p.max_tokens > 0 {
+        body["max_tokens"] = p.max_tokens.into();
+    }
     let v: serde_json::Value = agent
         .post(&url)
         .send_json(body)
@@ -231,7 +259,7 @@ fn ask(p: &ApiProfile, prompt: &str) -> Option<String> {
     (!s.is_empty()).then(|| s.to_owned())
 }
 fn explain(cfg: &Config, source: &str, tr: &str) -> (String, String) {
-    let Some(p) = profile(cfg) else {
+    let Some(p) = explainer(cfg) else {
         return ("ローカル解説モデル未設定".into(), String::new());
     };
     let ctx = PromptContext {
@@ -284,23 +312,29 @@ fn translate(cfg: &Config, s: &str) -> Option<(String, String)> {
 
 #[derive(Default)]
 struct Reader {
+    client: Option<windows::Win32::UI::Accessibility::IUIAutomation>,
     cached: Option<(String, String, String)>,
 }
 impl Reader {
-    fn read(&mut self, t: Target, cfg: &Config) -> Option<(String, String)> {
-        let (frame, r) = t.bounds(cfg.display.follow)?;
+    fn read(&mut self, t: Target, cfg: &Config, follow: bool) -> Option<(String, String)> {
+        let (frame, r) = t.bounds(follow)?;
         let h = HWND(t.window as _);
         let pt = POINT {
             x: (r.left + r.right) / 2,
             y: (r.top + r.bottom) / 2,
         };
         if unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) } == h
-            && let Some(text) = crate::uia::region_text(pt, r, t.pid)
+            && let Some(text) = crate::uia::region_text(&mut self.client, pt, r, t.pid)
         {
+            if t.bounds(follow) != Some((frame, r))
+                || unsafe { GetAncestor(WindowFromPoint(pt), GA_ROOT) } != h
+            {
+                return None;
+            }
             return Some((text, "UIA".into()));
         }
         let full = capture::capture_window(h).ok()?;
-        if !t.valid() || t.bounds(cfg.display.follow) != Some((frame, r)) {
+        if !t.valid() || t.bounds(follow) != Some((frame, r)) {
             return None;
         }
         let sx = full.width as f32 / (frame.right - frame.left) as f32;
@@ -342,6 +376,13 @@ impl Reader {
                     Err(e)
                 }
             })
+            .or_else(|err| {
+                if err.contains("テキストを検出できません") {
+                    Ok((String::new(), "win".to_string()))
+                } else {
+                    Err(err)
+                }
+            })
             .ok()?;
         self.cached = Some((hash, s.clone(), engine.clone()));
         Some((s, engine))
@@ -351,6 +392,7 @@ impl Reader {
 static READ: Mutex<()> = Mutex::new(());
 pub fn monitor(main: HWND, target: Target, cfg: Config, prior: String) -> Session {
     let mut session = Session::new(main);
+    session.configure(cfg.display);
     let state = session.shared.clone();
     let cfg = Arc::new(cfg);
     let pending = Arc::new(Mutex::new(None::<(u64, String)>));
@@ -368,9 +410,25 @@ pub fn monitor(main: HWND, target: Target, cfg: Config, prior: String) -> Sessio
                 if !state.current(id) {
                     continue;
                 }
-                let (tr, engine) = translate(&cfg, &s).unwrap_or_default();
-                state.send(id, Event::Result(tr.clone(), engine));
-                if cfg.display.auto && cfg.display.explanation && state.current(id) {
+                let start = std::time::Instant::now();
+                let visible = state.display.lock().unwrap().translation;
+                let (tr, engine) = if visible {
+                    translate(&cfg, &s).unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                crate::util::perf_log(
+                    cfg.perf_log,
+                    &format!(
+                        "continuous-translate {engine} {}ms",
+                        start.elapsed().as_millis()
+                    ),
+                );
+                if visible {
+                    state.send(id, Event::Result(tr.clone(), engine));
+                }
+                let display = *state.display.lock().unwrap();
+                if display.auto && display.explanation && state.current(id) {
                     let (text, name) = explain(&cfg, &s, &tr);
                     state.send(id, Event::Explanation(text, name));
                 }
@@ -393,15 +451,24 @@ pub fn monitor(main: HWND, target: Target, cfg: Config, prior: String) -> Sessio
                     state.send(state.next(), Event::Closed);
                     break;
                 }
+                let display = *state.display.lock().unwrap();
                 let read = {
                     let _guard = READ.lock().unwrap();
                     if state.current(0) {
                         break;
                     }
-                    reader.read(target, &cfg)
+                    reader.read(target, &cfg, display.follow)
                 };
                 if state.current(0) {
                     break;
+                }
+                if !target.valid() {
+                    state.send(state.next(), Event::Closed);
+                    break;
+                }
+                if display.follow != state.display.lock().unwrap().follow {
+                    stable.candidate = None;
+                    continue;
                 }
                 match read {
                     Some((s, via)) => {
@@ -413,14 +480,20 @@ pub fn monitor(main: HWND, target: Target, cfg: Config, prior: String) -> Sessio
                             paused = false;
                         }
                         if stable.accept(&s) {
+                            crate::util::perf_log(
+                                cfg.perf_log,
+                                &format!(
+                                    "continuous-read {via} {}ms",
+                                    started.elapsed().as_millis()
+                                ),
+                            );
                             let id = state.next();
                             if id == 0 {
                                 break;
                             }
                             state.send(id, Event::Source(s.clone(), via));
                             if !s.trim().is_empty()
-                                && (cfg.display.translation
-                                    || cfg.display.auto && cfg.display.explanation)
+                                && (display.translation || display.auto && display.explanation)
                             {
                                 *pending.lock().unwrap() = Some((id, s));
                                 inference.thread().unpark();
@@ -438,10 +511,11 @@ pub fn monitor(main: HWND, target: Target, cfg: Config, prior: String) -> Sessio
                     _ => {}
                 }
                 thread::park_timeout(
-                    Duration::from_millis(cfg.display.interval).saturating_sub(started.elapsed()),
+                    Duration::from_millis(display.interval).saturating_sub(started.elapsed()),
                 );
             }
             inference.thread().unpark();
+            drop(reader);
             unsafe {
                 windows::Win32::System::Com::CoUninitialize();
             }
@@ -486,6 +560,27 @@ mod tests {
         ] {
             assert!(!loopback(s))
         }
+    }
+    #[test]
+    fn translation_only_profile_cannot_explain() {
+        let mut cfg = Config {
+            default_api_profile: "local".into(),
+            api_profiles: vec![ApiProfile {
+                name: "local".into(),
+                api_type: ApiType::LlamaCpp,
+                model_name: "plamo-3-translate-2b".into(),
+                api_url: "http://localhost:8080/v1/chat/completions".into(),
+                explain_prompt: "{{original_text}}".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        assert!(profile(&cfg).is_some());
+        assert!(explainer(&cfg).is_none());
+        cfg.api_profiles[0].model_name = "chat".into();
+        assert!(explainer(&cfg).is_some());
+        cfg.api_profiles[0].api_url = "https://example.invalid/".into();
+        assert!(explainer(&cfg).is_none() && profile(&cfg).is_none());
     }
     #[test]
     fn old_config_and_display() {

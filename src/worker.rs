@@ -1496,7 +1496,7 @@ pub fn retranslate(
 }
 
 /// 範囲指定モード: 選択矩形をOCRして段落結合→翻訳、最初からピン留め (SPEC §3.2)
-pub fn region_cycle(generation: u64, rect: RECT, cfg: Config, main: isize) {
+pub fn region_cycle(generation: u64, rect: RECT, target: isize, cfg: Config, main: isize) {
     std::thread::spawn(move || {
         let tr_engine = cfg.default_translator.clone();
         init_com();
@@ -1505,17 +1505,8 @@ pub fn region_cycle(generation: u64, rect: RECT, cfg: Config, main: isize) {
         let cy = (rect.top + rect.bottom) / 2;
         let anchor = (rect.left, rect.bottom);
 
-        let hwnd = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::WindowFromPoint(
-                windows::Win32::Foundation::POINT { x: cx, y: cy },
-            )
-        };
-        let root = unsafe {
-            windows::Win32::UI::WindowsAndMessaging::GetAncestor(
-                hwnd,
-                windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
-            )
-        };
+        // 単発と継続の両方で、矩形確定時に決めたウィンドウを使用する。
+        let root = windows::Win32::Foundation::HWND(target as _);
         if root.is_invalid() {
             post(
                 main,

@@ -487,13 +487,54 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
         need_w = need_w.max(PAD + sys_text_w + 10 + sys_fixed_controls_w);
         y += sys_row_h + 8;
 
+        let compact = !content.display.source && !content.display.explanation;
+        let retained = content.retained;
+        if content.edit.is_none() {
+            let mut left = PAD;
+            let mut command = |label: &str, id, active, width| {
+                items.push(Item::Chip {
+                    rect: RECT {
+                        left,
+                        top: y,
+                        right: left + width,
+                        bottom: y + CHIP_H,
+                    },
+                    label: label.into(),
+                    id,
+                    active,
+                    enabled: true,
+                });
+                left += width + 6;
+            };
+            if content.running {
+                command("停止", crate::overlay::CHIP_STOP, true, 64);
+            } else if content.can_monitor && !content.tr_pending && !content.ocr_pending {
+                command("継続翻訳を開始", crate::overlay::CHIP_START, false, 122);
+            }
+            command("表示 ▾", crate::overlay::CHIP_DISPLAY, false, 68);
+            if compact
+                && content
+                    .translation
+                    .as_ref()
+                    .is_some_and(|t| !t.trim().is_empty())
+            {
+                command("コピー", CHIP_COPY_TR, false, 72);
+                if let Some(label) = content.toggle_label {
+                    command(label, CHIP_TOGGLE_TR, false, 72);
+                }
+            }
+            y += CHIP_H + 6;
+            need_w = need_w.max(left + PAD);
+        }
         // 【入力内容】: 対象アプリ情報 + UIAパスノードボタン + OCR対象画像ボタン。コピーは見出しラベルの左端。
         // クリップボードに取り込める内容があれば「コピー中の内容」ボタンのため表示する (SPECv0.5.4 §20)
-        if !content.app_title.is_empty()
-            || content.has_image
-            || !content.uia_nodes.is_empty()
-            || content.selected_text.is_some()
-            || content.clipboard_kind != crate::util::ClipboardKind::None
+        if !retained
+            && !compact
+            && (!content.app_title.is_empty()
+                || content.has_image
+                || !content.uia_nodes.is_empty()
+                || content.selected_text.is_some()
+                || content.clipboard_kind != crate::util::ClipboardKind::None)
         {
             let block_start = y;
             // UIAノード詳細JSONがあるとき (=UIA経路) は、アプリ情報コピーの隣に
@@ -713,7 +754,9 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
         // 原文が空でも、保持画像がある(=直近のOCRが失敗しただけ)ならブロック自体は表示し続け、
         // OCRエンジン切替チップで再試行できるようにする (SPECv0.5.2追補)。
         // 再認識中もブロックを消さず「読み取り中…」を出す (SPECv0.5.4 §6)。
-        if !content.source.is_empty() || content.has_image || content.ocr_pending {
+        if content.display.source
+            && (!content.source.is_empty() || content.has_image || content.ocr_pending)
+        {
             let block_start = y;
             let heading = if content.via_clipboard {
                 // クリップボードのテキスト取り込みはOCRを経ていない (SPECv0.5.4 §20)
@@ -730,7 +773,10 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 y,
                 &heading,
                 heading_color,
-                &[("📋", CHIP_COPY_SRC, true), ("✏️", CHIP_EDIT_SRC, true)],
+                &[
+                    ("📋", CHIP_COPY_SRC, true),
+                    ("✏️", CHIP_EDIT_SRC, !retained),
+                ],
                 &mut need_w,
             );
             y += hh + 4;
@@ -761,21 +807,23 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             need_w = need_w.max(sw + PAD * 2 + 4);
 
             // UIA経路はOCRを行っていないため、どのOCRエンジンもアクティブ表示にしない
-            let ocr_cur: &str = if content.via_uia {
-                ""
-            } else {
-                content.cur_ocr_chip_key.as_str()
-            };
-            chip_row(
-                &mut items,
-                &mut y,
-                &content.ocr_keys,
-                &content.ocr_labels,
-                ocr_cur,
-                &content.ocr_enabled,
-                CHIP_OCR_BASE,
-                &mut need_w,
-            );
+            if !retained {
+                let ocr_cur: &str = if content.via_uia {
+                    ""
+                } else {
+                    content.cur_ocr_chip_key.as_str()
+                };
+                chip_row(
+                    &mut items,
+                    &mut y,
+                    &content.ocr_keys,
+                    &content.ocr_labels,
+                    ocr_cur,
+                    &content.ocr_enabled,
+                    CHIP_OCR_BASE,
+                    &mut need_w,
+                );
+            }
             let accent = thm.uia_badge;
             panel_spans.push((block_start, y, accent));
             y += 6;
@@ -793,9 +841,15 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
         } else {
             content.translation.clone()
         };
-        if let Some(t) = &translation_body {
+        if content.display.translation
+            && let Some(t) = &translation_body
+        {
             let block_start = y;
-            if content.translation_heading.is_none() && !content.source_lang.is_empty() {
+            if !compact
+                && !retained
+                && content.translation_heading.is_none()
+                && !content.source_lang.is_empty()
+            {
                 let lab = format!("{}→{}", content.source_lang, content.target_lang);
                 let (cw, _) = measure(hdc, &lab, FONT_CHIP, false, 200);
                 need_w = need_w.max(PAD + 200 + cw + 18 + PANEL_MARGIN + 6);
@@ -814,20 +868,22 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             };
             let mut actions = vec![
                 ("📋", CHIP_COPY_TR, !t.trim().is_empty()),
-                ("✏️", CHIP_EDIT_TR, true),
+                ("✏️", CHIP_EDIT_TR, !retained),
             ];
             if let Some(label) = content.toggle_label {
                 actions.push((label, CHIP_TOGGLE_TR, true));
             }
-            let hh = heading_row(
-                &mut items,
-                y,
-                &heading,
-                thm.accent_tr,
-                &actions,
-                &mut need_w,
-            );
-            y += hh + 4;
+            if !compact {
+                let hh = heading_row(
+                    &mut items,
+                    y,
+                    &heading,
+                    thm.accent_tr,
+                    &actions,
+                    &mut need_w,
+                );
+                y += hh + 4;
+            }
 
             let (tw, th) = measure(hdc, t, FONT_BODY, false, MAXW);
             let text_h = th.max(24);
@@ -848,238 +904,256 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             y += text_h + 8;
             need_w = need_w.max(tw + PAD * 2 + 4);
 
-            chip_row(
-                &mut items,
-                &mut y,
-                &content.tr_keys,
-                &content.tr_labels,
-                &content.cur_tr_chip_key,
-                &content.tr_enabled,
-                CHIP_TR_BASE,
-                &mut need_w,
-            );
-            if let Some((_, _, ref mut by)) = swap_btn {
-                *by = y - CHIP_H;
+            if !compact && !retained {
+                chip_row(
+                    &mut items,
+                    &mut y,
+                    &content.tr_keys,
+                    &content.tr_labels,
+                    &content.cur_tr_chip_key,
+                    &content.tr_enabled,
+                    CHIP_TR_BASE,
+                    &mut need_w,
+                );
+                if let Some((_, _, ref mut by)) = swap_btn {
+                    *by = y - CHIP_H;
+                }
             }
             panel_spans.push((block_start, y, thm.accent_tr));
             y += 6;
         }
 
         // 【解説】ブロック
-        let block_start = y;
-        let heading = if content.explanation.is_some() {
-            if content.explain_engine.is_empty() {
-                "【解説結果】".to_string()
+        if content.display.explanation {
+            let block_start = y;
+            let heading = if content.explanation.is_some() {
+                if content.explain_engine.is_empty() {
+                    "【解説結果】".to_string()
+                } else {
+                    format!("【解説結果 ({})】", content.explain_engine)
+                }
             } else {
-                format!("【解説結果 ({})】", content.explain_engine)
-            }
-        } else {
-            "【解説】".to_string()
-        };
+                "【解説】".to_string()
+            };
 
-        let copy_btns: &[(&str, usize, bool)] =
-            &[("📋", CHIP_COPY, true), ("✏️", CHIP_EDIT_EXP, true)];
+            let copy_btns: &[(&str, usize, bool)] = &[
+                ("📋", CHIP_COPY, content.explanation.is_some()),
+                ("✏️", CHIP_EDIT_EXP, !retained),
+            ];
 
-        let hh = heading_row(
-            &mut items,
-            y,
-            &heading,
-            thm.accent_explain,
-            copy_btns,
-            &mut need_w,
-        );
-        y += hh + 4;
+            let hh = heading_row(
+                &mut items,
+                y,
+                &heading,
+                thm.accent_explain,
+                copy_btns,
+                &mut need_w,
+            );
+            y += hh + 4;
 
-        if content.explaining {
-            let (tw, th) = measure(hdc, "解説を取得中...", FONT_HEADING, false, MAXW);
-            items.push(Item::Text {
-                rect: RECT {
-                    left: PAD,
-                    top: y,
-                    right: PAD + MAXW,
-                    bottom: y + th,
-                },
-                text: "解説を取得中...".to_string(),
-                size: FONT_HEADING,
-                color: thm.status,
-                bold: false,
-                mono: false,
-            });
-            y += th + 8;
-            need_w = need_w.max(tw + PAD * 2 + 4);
-        } else if let Some(expl) = &content.explanation {
-            // Markdownをブロック単位で解析し、見出し/箇条書き/コードブロック/強調段落/水平線を
-            // それぞれのスタイルで描画する (SPECv0.5.2追補)。コピーは常にMarkdown原文を扱う。
-            for b in crate::markdown::parse(expl) {
-                match b.kind {
-                    crate::markdown::BlockKind::Rule => {
-                        let text = "─".repeat(40);
-                        let (tw, th) = measure(hdc, &text, FONT_INFO, false, MAXW);
-                        items.push(Item::Text {
-                            rect: RECT {
-                                left: PAD,
-                                top: y,
-                                right: PAD + MAXW,
-                                bottom: y + th,
-                            },
-                            text,
-                            size: FONT_INFO,
-                            color: thm.panel_border,
-                            bold: false,
-                            mono: false,
-                        });
-                        y += th + 6;
-                        need_w = need_w.max(tw + PAD * 2 + 4);
-                    }
-                    crate::markdown::BlockKind::Heading(level) => {
-                        let size = match level {
-                            1 => FONT_BODY + 4,
-                            2 => FONT_BODY + 2,
-                            _ => FONT_BODY,
-                        };
-                        let (tw, th) = measure(hdc, &b.text, size, true, MAXW);
-                        items.push(Item::Text {
-                            rect: RECT {
-                                left: PAD,
-                                top: y,
-                                right: PAD + MAXW,
-                                bottom: y + th,
-                            },
-                            text: b.text,
-                            size,
-                            color: thm.text,
-                            bold: true,
-                            mono: false,
-                        });
-                        y += th + 6;
-                        need_w = need_w.max(tw + PAD * 2 + 4);
-                    }
-                    crate::markdown::BlockKind::ListItem { depth } => {
-                        let indent = PAD + (depth as i32) * 16;
-                        let item_maxw = (MAXW - (depth as i32) * 16).max(80);
-                        let (tw, th) = measure(hdc, &b.text, FONT_BODY, b.bold, item_maxw);
-                        let text_h = th.max(20);
-                        items.push(Item::Text {
-                            rect: RECT {
-                                left: indent,
-                                top: y,
-                                right: indent + item_maxw,
-                                bottom: y + text_h,
-                            },
-                            text: b.text,
-                            size: FONT_BODY,
-                            color: thm.text,
-                            bold: b.bold,
-                            mono: false,
-                        });
-                        y += text_h + 4;
-                        need_w = need_w.max(indent + tw + PAD + 4);
-                    }
-                    crate::markdown::BlockKind::CodeBlock => {
-                        let indent = PAD + 8;
-                        let code_maxw = MAXW - 8;
-                        let (tw, th) =
-                            measure_font(hdc, &b.text, FONT_INFO, false, true, code_maxw);
-                        let text_h = th.max(16);
-                        items.push(Item::Text {
-                            rect: RECT {
-                                left: indent,
-                                top: y,
-                                right: indent + code_maxw,
-                                bottom: y + text_h,
-                            },
-                            text: b.text,
-                            size: FONT_INFO,
-                            color: thm.label,
-                            bold: false,
-                            mono: true,
-                        });
-                        y += text_h + 8;
-                        need_w = need_w.max(indent + tw + PAD + 4);
-                    }
-                    crate::markdown::BlockKind::Table => {
-                        // 桁揃え済みの簡易表を等幅フォントで描画する (SPECv0.5.4 §5)。
-                        let indent = PAD + 8;
-                        let table_maxw = MAXW - 8;
-                        let (tw, th) =
-                            measure_font(hdc, &b.text, FONT_INFO, false, true, table_maxw);
-                        let text_h = th.max(16);
-                        items.push(Item::Text {
-                            rect: RECT {
-                                left: indent,
-                                top: y,
-                                right: indent + table_maxw,
-                                bottom: y + text_h,
-                            },
-                            text: b.text,
-                            size: FONT_INFO,
-                            color: thm.text,
-                            bold: false,
-                            mono: true,
-                        });
-                        y += text_h + 8;
-                        need_w = need_w.max(indent + tw + PAD + 4);
-                    }
-                    crate::markdown::BlockKind::Paragraph => {
-                        let (tw, th) = measure(hdc, &b.text, FONT_BODY, b.bold, MAXW);
-                        let text_h = th.max(20);
-                        items.push(Item::Text {
-                            rect: RECT {
-                                left: PAD,
-                                top: y,
-                                right: PAD + MAXW,
-                                bottom: y + text_h,
-                            },
-                            text: b.text,
-                            size: FONT_BODY,
-                            color: thm.text,
-                            bold: b.bold,
-                            mono: false,
-                        });
-                        y += text_h + 8;
-                        need_w = need_w.max(tw + PAD * 2 + 4);
+            if content.explaining || (retained && content.explanation.is_none()) {
+                let message = if content.explaining {
+                    "解説を取得中…"
+                } else if !content.display.auto {
+                    "自動解説はオフです"
+                } else if !content.running {
+                    "解説なし"
+                } else if content.source.is_empty() {
+                    "文字待ち"
+                } else {
+                    "解説を取得中…"
+                };
+                let (tw, th) = measure(hdc, message, FONT_HEADING, false, MAXW);
+                items.push(Item::Text {
+                    rect: RECT {
+                        left: PAD,
+                        top: y,
+                        right: PAD + MAXW,
+                        bottom: y + th,
+                    },
+                    text: message.to_string(),
+                    size: FONT_HEADING,
+                    color: thm.status,
+                    bold: false,
+                    mono: false,
+                });
+                y += th + 8;
+                need_w = need_w.max(tw + PAD * 2 + 4);
+            } else if let Some(expl) = &content.explanation {
+                // Markdownをブロック単位で解析し、見出し/箇条書き/コードブロック/強調段落/水平線を
+                // それぞれのスタイルで描画する (SPECv0.5.2追補)。コピーは常にMarkdown原文を扱う。
+                for b in crate::markdown::parse(expl) {
+                    match b.kind {
+                        crate::markdown::BlockKind::Rule => {
+                            let text = "─".repeat(40);
+                            let (tw, th) = measure(hdc, &text, FONT_INFO, false, MAXW);
+                            items.push(Item::Text {
+                                rect: RECT {
+                                    left: PAD,
+                                    top: y,
+                                    right: PAD + MAXW,
+                                    bottom: y + th,
+                                },
+                                text,
+                                size: FONT_INFO,
+                                color: thm.panel_border,
+                                bold: false,
+                                mono: false,
+                            });
+                            y += th + 6;
+                            need_w = need_w.max(tw + PAD * 2 + 4);
+                        }
+                        crate::markdown::BlockKind::Heading(level) => {
+                            let size = match level {
+                                1 => FONT_BODY + 4,
+                                2 => FONT_BODY + 2,
+                                _ => FONT_BODY,
+                            };
+                            let (tw, th) = measure(hdc, &b.text, size, true, MAXW);
+                            items.push(Item::Text {
+                                rect: RECT {
+                                    left: PAD,
+                                    top: y,
+                                    right: PAD + MAXW,
+                                    bottom: y + th,
+                                },
+                                text: b.text,
+                                size,
+                                color: thm.text,
+                                bold: true,
+                                mono: false,
+                            });
+                            y += th + 6;
+                            need_w = need_w.max(tw + PAD * 2 + 4);
+                        }
+                        crate::markdown::BlockKind::ListItem { depth } => {
+                            let indent = PAD + (depth as i32) * 16;
+                            let item_maxw = (MAXW - (depth as i32) * 16).max(80);
+                            let (tw, th) = measure(hdc, &b.text, FONT_BODY, b.bold, item_maxw);
+                            let text_h = th.max(20);
+                            items.push(Item::Text {
+                                rect: RECT {
+                                    left: indent,
+                                    top: y,
+                                    right: indent + item_maxw,
+                                    bottom: y + text_h,
+                                },
+                                text: b.text,
+                                size: FONT_BODY,
+                                color: thm.text,
+                                bold: b.bold,
+                                mono: false,
+                            });
+                            y += text_h + 4;
+                            need_w = need_w.max(indent + tw + PAD + 4);
+                        }
+                        crate::markdown::BlockKind::CodeBlock => {
+                            let indent = PAD + 8;
+                            let code_maxw = MAXW - 8;
+                            let (tw, th) =
+                                measure_font(hdc, &b.text, FONT_INFO, false, true, code_maxw);
+                            let text_h = th.max(16);
+                            items.push(Item::Text {
+                                rect: RECT {
+                                    left: indent,
+                                    top: y,
+                                    right: indent + code_maxw,
+                                    bottom: y + text_h,
+                                },
+                                text: b.text,
+                                size: FONT_INFO,
+                                color: thm.label,
+                                bold: false,
+                                mono: true,
+                            });
+                            y += text_h + 8;
+                            need_w = need_w.max(indent + tw + PAD + 4);
+                        }
+                        crate::markdown::BlockKind::Table => {
+                            // 桁揃え済みの簡易表を等幅フォントで描画する (SPECv0.5.4 §5)。
+                            let indent = PAD + 8;
+                            let table_maxw = MAXW - 8;
+                            let (tw, th) =
+                                measure_font(hdc, &b.text, FONT_INFO, false, true, table_maxw);
+                            let text_h = th.max(16);
+                            items.push(Item::Text {
+                                rect: RECT {
+                                    left: indent,
+                                    top: y,
+                                    right: indent + table_maxw,
+                                    bottom: y + text_h,
+                                },
+                                text: b.text,
+                                size: FONT_INFO,
+                                color: thm.text,
+                                bold: false,
+                                mono: true,
+                            });
+                            y += text_h + 8;
+                            need_w = need_w.max(indent + tw + PAD + 4);
+                        }
+                        crate::markdown::BlockKind::Paragraph => {
+                            let (tw, th) = measure(hdc, &b.text, FONT_BODY, b.bold, MAXW);
+                            let text_h = th.max(20);
+                            items.push(Item::Text {
+                                rect: RECT {
+                                    left: PAD,
+                                    top: y,
+                                    right: PAD + MAXW,
+                                    bottom: y + text_h,
+                                },
+                                text: b.text,
+                                size: FONT_BODY,
+                                color: thm.text,
+                                bold: b.bold,
+                                mono: false,
+                            });
+                            y += text_h + 8;
+                            need_w = need_w.max(tw + PAD * 2 + 4);
+                        }
                     }
                 }
             }
+
+            // 解説チップ: OCR/翻訳と同様、呼び出し可能なLLMプロファイル1つにつき1ボタン (SPECv0.5.2追補)。
+            // クリックしたプロファイルの既定解説プロンプトをそのまま送信する。
+            if !retained {
+                let explain_chip_y = y;
+                chip_row(
+                    &mut items,
+                    &mut y,
+                    &content.explain_keys,
+                    &content.explain_labels,
+                    &content.cur_explain_chip_key,
+                    &content.explain_enabled,
+                    CHIP_EXPLAIN_BASE,
+                    &mut need_w,
+                );
+
+                // プロンプトを編集してから送信するボタン: プロファイルチップと同じ行の右端に固定配置する
+                {
+                    let lab = "解説プロンプトを編集して送信";
+                    let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
+                    let w = cw + 20;
+                    let right = PAD + MAXW;
+                    items.push(Item::Chip {
+                        rect: RECT {
+                            left: right - w,
+                            top: explain_chip_y,
+                            right,
+                            bottom: explain_chip_y + CHIP_H,
+                        },
+                        label: lab.to_string(),
+                        id: CHIP_EXPLAIN,
+                        active: false,
+                        enabled: true,
+                    });
+                    need_w = need_w.max(MAXW + PAD);
+                }
+            }
+            panel_spans.push((block_start, y, thm.accent_explain));
+            y += 6;
         }
-
-        // 解説チップ: OCR/翻訳と同様、呼び出し可能なLLMプロファイル1つにつき1ボタン (SPECv0.5.2追補)。
-        // クリックしたプロファイルの既定解説プロンプトをそのまま送信する。
-        let explain_chip_y = y;
-        chip_row(
-            &mut items,
-            &mut y,
-            &content.explain_keys,
-            &content.explain_labels,
-            &content.cur_explain_chip_key,
-            &content.explain_enabled,
-            CHIP_EXPLAIN_BASE,
-            &mut need_w,
-        );
-
-        // プロンプトを編集してから送信するボタン: プロファイルチップと同じ行の右端に固定配置する
-        {
-            let lab = "解説プロンプトを編集して送信";
-            let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
-            let w = cw + 20;
-            let right = PAD + MAXW;
-            items.push(Item::Chip {
-                rect: RECT {
-                    left: right - w,
-                    top: explain_chip_y,
-                    right,
-                    bottom: explain_chip_y + CHIP_H,
-                },
-                label: lab.to_string(),
-                id: CHIP_EXPLAIN,
-                active: false,
-                enabled: true,
-            });
-            need_w = need_w.max(MAXW + PAD);
-        }
-
-        panel_spans.push((block_start, y, thm.accent_explain));
-        y += 6;
 
         let w = need_w.min(MAXW + PAD * 2);
 
@@ -1141,7 +1215,7 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             label: "📌".to_string(),
             id: CHIP_PIN,
             active: content.pinned,
-            enabled: !content.busy,
+            enabled: !content.busy && !content.running,
         });
         items.push(Item::Chip {
             rect: RECT {

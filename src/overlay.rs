@@ -54,6 +54,9 @@ pub const CHIP_SWAP_LANG: usize = 110;
 pub const CHIP_OPEN_LOG: usize = 111;
 /// 使い方を表示
 pub const CHIP_HELP: usize = 129;
+pub const CHIP_DISPLAY: usize = 131;
+pub const CHIP_START: usize = 132;
+pub const CHIP_STOP: usize = 133;
 pub const CHIP_TOGGLE_TR: usize = 130;
 /// UIAパスノードのボタンID基点(祖先ノード最大5 + 子孫連結ノード1の範囲を確保)
 pub const CHIP_UIA_NODE_BASE: usize = 200;
@@ -168,6 +171,10 @@ struct EditState {
 
 #[derive(Default, Clone)]
 pub struct OverlayContent {
+    pub display: crate::config::DisplayOptions,
+    pub can_monitor: bool,
+    pub running: bool,
+    pub retained: bool,
     pub main_hwnd: isize,
     pub boss_guard: bool,
     pub anchor: (i32, i32),

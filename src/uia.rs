@@ -768,6 +768,48 @@ fn element_node_name(e: &windows::Win32::UI::Accessibility::IUIAutomationElement
     }
 }
 
+/// 継続取得では現在の選択文字列を使わず、対象内に収まるテキストだけを返す。
+pub fn region_text(
+    client: &mut Option<IUIAutomation>,
+    point: POINT,
+    rect: RECT,
+    pid: u32,
+) -> Option<String> {
+    unsafe {
+        if client.is_none() {
+            *client = CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok();
+        }
+        let auto = client.as_ref()?;
+        let el = auto.ElementFromPoint(point).ok()?;
+        if el.CurrentProcessId().ok()? as u32 != pid || el.CurrentIsPassword().ok()?.as_bool() {
+            return None;
+        }
+        let fits = |b: &RECT| {
+            b.left >= rect.left
+                && b.top >= rect.top
+                && b.right <= rect.right
+                && b.bottom <= rect.bottom
+                && b.right > b.left
+                && b.bottom > b.top
+        };
+        if el.CurrentControlType().ok()? == UIA_TextControlTypeId
+            && fits(&el.CurrentBoundingRectangle().ok()?)
+        {
+            let text = sanitize_uia_text(&el.CurrentName().ok()?.to_string());
+            if !text.trim().is_empty() {
+                return Some(text);
+            }
+        }
+        let hit = find_text_hit(auto, el, point)?;
+        let bounds = range_rects(hit.range.as_ref()?);
+        (!bounds.is_empty()
+            && bounds.iter().all(fits)
+            && !hit.text.trim().is_empty()
+            && hit.element.CurrentProcessId().ok()? as u32 == pid)
+            .then_some(hit.text)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{UIA_FULLTEXT_MAX, sanitize_uia_text, should_adopt_fulltext};
@@ -810,40 +852,5 @@ mod tests {
     fn leaves_normal_text_untouched() {
         let s = "Hello, world!";
         assert_eq!(sanitize_uia_text(s), "Hello, world!");
-    }
-}
-
-/// 継続取得では現在の選択文字列を使わず、対象内に収まるテキストだけを返す。
-pub fn region_text(point: POINT, rect: RECT, pid: u32) -> Option<String> {
-    unsafe {
-        let auto: IUIAutomation =
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()?;
-        let el = auto.ElementFromPoint(point).ok()?;
-        if el.CurrentProcessId().ok()? as u32 != pid || el.CurrentIsPassword().ok()?.as_bool() {
-            return None;
-        }
-        let fits = |b: &RECT| {
-            b.left >= rect.left
-                && b.top >= rect.top
-                && b.right <= rect.right
-                && b.bottom <= rect.bottom
-                && b.right > b.left
-                && b.bottom > b.top
-        };
-        if el.CurrentControlType().ok()? == UIA_TextControlTypeId
-            && fits(&el.CurrentBoundingRectangle().ok()?)
-        {
-            let text = sanitize_uia_text(&el.CurrentName().ok()?.to_string());
-            if !text.trim().is_empty() {
-                return Some(text);
-            }
-        }
-        let hit = find_text_hit(&auto, el, point)?;
-        let bounds = range_rects(hit.range.as_ref()?);
-        (!bounds.is_empty()
-            && bounds.iter().all(fits)
-            && !hit.text.trim().is_empty()
-            && hit.element.CurrentProcessId().ok()? as u32 == pid)
-            .then_some(hit.text)
     }
 }

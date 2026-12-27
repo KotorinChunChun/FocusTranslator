@@ -317,7 +317,16 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         WM_APP_CHIP => {
-            crate::chip_handler::handle_chip(wparam.0);
+            match wparam.0 {
+                overlay::CHIP_DISPLAY => continuous::display_menu(),
+                overlay::CHIP_START => {
+                    with_app(continuous::start_continuous);
+                }
+                overlay::CHIP_STOP => {
+                    with_app(continuous::stop);
+                }
+                id => crate::chip_handler::handle_chip(id),
+            }
             LRESULT(0)
         }
         crate::live::NOTIFY => {
@@ -682,6 +691,7 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 // OCR結果が届いたので読み取り中表示を解除する (SPECv0.5.4 §6)
                 app.ocr_pending = false;
                 app.copy_notice = None;
+                app.live.auto = None;
                 app.source = text;
                 app.results.clear();
                 app.via_uia = method == "UIA";
@@ -759,12 +769,14 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 app.tr_pending = false;
                 app.status = Some(msg);
                 app.error_only = false;
+                continuous::auto(app);
                 sync_overlay(app);
             }
             worker::WorkerMsg::TranslationFailed { msg } => {
                 app.tr_pending = false;
                 app.results.failed();
                 app.status = Some(msg);
+                continuous::auto(app);
                 sync_overlay(app);
             }
             worker::WorkerMsg::Error {
@@ -853,7 +865,7 @@ pub fn handle_region(rect: RECT, continuous: bool) {
             continuous::start_continuous(app);
         });
     } else {
-        worker::region_cycle(generation, rect, cfg, main);
+        worker::region_cycle(generation, rect, target, cfg, main);
     }
 }
 
@@ -865,6 +877,10 @@ pub fn reload_config(hwnd: HWND) {
         let keep_profile = app.cfg.active_api_profile.clone();
         app.cfg = Config::load();
         app.cfg.active_api_profile = keep_profile;
+        if app.live.target.is_some_and(|t| !t.allowed(&app.cfg)) {
+            continuous::stop(app);
+            app.live.target = None;
+        }
         // オーバーレイのテーマ設定を反映する (sync_overlay の再描画で配色が切り替わる)
         crate::overlay_layout::apply_theme(&app.cfg.overlay_theme);
         let main_title = crate::util::to_wide(crate::util::app_display_name(app.cfg.boss_guard));
@@ -932,6 +948,10 @@ pub fn sync_overlay(app: &mut App) {
     let explain_enabled = vec![true; explain_keys.len()];
     let shown = app.results.current.as_ref().filter(|r| !r.text.is_empty());
     let content = OverlayContent {
+        display: app.cfg.display,
+        can_monitor: app.live.target.is_some(),
+        running: app.live.monitor.is_some(),
+        retained: app.live.retained,
         main_hwnd: app.main.0 as isize,
         boss_guard: app.cfg.boss_guard,
         anchor: app.anchor,
