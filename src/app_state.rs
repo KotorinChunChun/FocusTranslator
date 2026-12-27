@@ -57,9 +57,11 @@ pub enum Mode {
     Pinned,
 }
 
+pub(crate) mod continuous;
 pub(crate) mod results;
 
 pub struct App {
+    pub live: continuous::Control,
     pub cfg: Config,
     pub instance: HINSTANCE,
     pub main: HWND,
@@ -193,6 +195,7 @@ pub fn init(cfg: Config, instance: HINSTANCE, main: HWND, overlay: HWND) {
     let cur_tr = cfg.default_translator.clone();
     APP.with(|a| {
         *a.borrow_mut() = Some(App {
+            live: Default::default(),
             cfg,
             instance,
             main,
@@ -289,7 +292,9 @@ pub unsafe extern "system" fn wndproc(
         crate::text_capture::WM_REGION_SHORTCUT => {
             crate::copy_feedback::hide();
             let inst = with_app(|app| app.instance).unwrap_or_default();
-            region::start(inst, hwnd);
+            if !region::is_open() {
+                region::start(inst, hwnd, wparam.0 == 1);
+            }
             LRESULT(0)
         }
         WM_APP_TRAY => {
@@ -315,9 +320,13 @@ pub unsafe extern "system" fn wndproc(
             crate::chip_handler::handle_chip(wparam.0);
             LRESULT(0)
         }
+        crate::live::NOTIFY => {
+            with_app(continuous::receive);
+            LRESULT(0)
+        }
         WM_APP_REGION => {
             let rect = unsafe { *Box::from_raw(lparam.0 as *mut RECT) };
-            handle_region(rect);
+            handle_region(rect, wparam.0 == 1);
             LRESULT(0)
         }
         WM_APP_CFG => {
@@ -357,6 +366,7 @@ pub unsafe extern "system" fn wndproc(
             LRESULT(0)
         }
         windows::Win32::UI::WindowsAndMessaging::WM_DESTROY => {
+            with_app(|a| a.live = Default::default());
             tray::remove_icon(hwnd);
             unsafe {
                 let _ = windows::Win32::UI::WindowsAndMessaging::KillTimer(Some(hwnd), TIMER_POLL);
@@ -376,9 +386,14 @@ pub fn handle_command(hwnd: HWND, cmd: usize) {
             let inst = with_app(|app| app.instance).unwrap_or_default();
             settings::open(inst, hwnd);
         }
-        tray::CMD_REGION => {
+        tray::CMD_STOP => {
+            with_app(continuous::stop);
+        }
+        tray::CMD_REGION | tray::CMD_CONTINUOUS => {
             let inst = with_app(|app| app.instance).unwrap_or_default();
-            region::start(inst, hwnd);
+            if !region::is_open() {
+                region::start(inst, hwnd, cmd == tray::CMD_CONTINUOUS);
+            }
         }
         tray::CMD_LOGVIEWER => {
             let inst = with_app(|app| app.instance).unwrap_or_default();
@@ -549,6 +564,7 @@ fn start_cycle_params(app: &mut App) -> Option<(u64, i32, i32, isize, Config, is
         }
         root.0 as isize
     };
+    app.live = Default::default();
     app.generation += 1;
     app.mode = Mode::Recognizing;
     app.results.clear();
@@ -571,6 +587,7 @@ fn start_cycle_params(app: &mut App) -> Option<(u64, i32, i32, isize, Config, is
 }
 
 pub fn close_overlay(app: &mut App) {
+    app.live = Default::default();
     overlay::hide(app.overlay);
     app.mode = Mode::Idle;
     app.generation += 1;
@@ -734,6 +751,7 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 // 同一アプリ・同一テキストの解説がDBにあれば、クリック不要で自動表示する
                 // (SPECv0.5.4 §2)。API呼び出しは行わない。
                 autoload_cached_explanation(app);
+                continuous::auto(app);
                 util::perf_log(app.cfg.perf_log, &format!("show-translation total={ms}ms"));
                 sync_overlay(app);
             }
@@ -794,7 +812,7 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
 }
 
 /// 範囲指定の選択結果 (SPEC §3.2)
-pub fn handle_region(rect: RECT) {
+pub fn handle_region(rect: RECT, continuous: bool) {
     // 画像編集画面を開いたまま範囲指定した場合も、ホールドキー起動時と同様に
     // 古い編集セッションを破棄してから開始する (展開したまま前の画像が残るのを防ぐ)。
     overlay::exit_edit_mode();
@@ -813,8 +831,9 @@ pub fn handle_region(rect: RECT) {
         }
     };
     let Some((generation, cfg, main)) = with_app(|app| {
-        overlay::hide(app.overlay);
-        app.generation += 1;
+        close_overlay(app);
+        app.live.target = crate::live::Target::new(target, rect, &app.cfg);
+        app.anchor = (rect.left, rect.bottom);
         app.mode = Mode::Recognizing;
         app.results.clear();
         app.copy_notice = None;
@@ -828,7 +847,14 @@ pub fn handle_region(rect: RECT) {
     }) else {
         return;
     };
-    worker::region_cycle(generation, rect, cfg, main);
+    if continuous {
+        with_app(|app| {
+            app.mode = Mode::Pinned;
+            continuous::start_continuous(app);
+        });
+    } else {
+        worker::region_cycle(generation, rect, cfg, main);
+    }
 }
 
 pub fn reload_config(hwnd: HWND) {

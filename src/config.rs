@@ -229,9 +229,42 @@ impl ApiType {
     }
 }
 
+#[derive(Serialize, Deserialize, Clone, Copy, Debug)]
+#[serde(default)]
+pub struct DisplayOptions {
+    pub source: bool,
+    pub translation: bool,
+    pub explanation: bool,
+    pub auto: bool,
+    pub follow: bool,
+    pub interval: u64,
+}
+impl Default for DisplayOptions {
+    fn default() -> Self {
+        Self {
+            source: true,
+            translation: true,
+            explanation: true,
+            auto: false,
+            follow: true,
+            interval: 200,
+        }
+    }
+}
+impl DisplayOptions {
+    pub fn normalize(&mut self) {
+        if !self.source && !self.translation && !self.explanation {
+            self.translation = true;
+        }
+        if !matches!(self.interval, 100 | 200 | 500 | 1000) {
+            self.interval = 200;
+        }
+    }
+}
 #[derive(Serialize, Deserialize, Clone, Debug)]
 #[serde(default)]
 pub struct Config {
+    pub display: DisplayOptions,
     /// ホールドキー(1つ目): "なし" | "Ctrl" | "LCtrl" | "RCtrl" | "Shift" | "LShift" |
     /// "RShift" | "Alt" | "LAlt" | "RAlt" | "Win" | "LWin" | "RWin" | "F8"
     pub hold_key: String,
@@ -515,6 +548,7 @@ pub struct PromptContext {
 impl Default for Config {
     fn default() -> Self {
         Config {
+            display: DisplayOptions::default(),
             hold_key: "RCtrl".into(),
             hold_key2: "なし".into(),
             text_capture_key: "F8".into(),
@@ -579,6 +613,7 @@ impl Config {
             Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
             Err(_) => Config::default(),
         };
+        cfg.display.normalize();
         let mut migrated = false;
         // 既定プロファイル未確定 = このプロファイル管理の仕組み (default_api_profile) を
         // まだ経ていない旧設定。この間だけ「不足している既定プロファイルの補充」を行う。

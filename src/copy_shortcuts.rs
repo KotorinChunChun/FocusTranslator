@@ -20,16 +20,18 @@ pub enum Action {
     CopyText,
     CopyImage,
     Region,
+    Continuous,
 }
 
 impl Action {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Translate,
         Self::Preview,
         Self::CaptureText,
         Self::CopyText,
         Self::CopyImage,
         Self::Region,
+        Self::Continuous,
     ];
 
     pub fn label(self) -> &'static str {
@@ -40,6 +42,7 @@ impl Action {
             Self::CopyText => "文字コピー",
             Self::CopyImage => "画像コピー",
             Self::Region => "範囲指定",
+            Self::Continuous => "継続翻訳",
         }
     }
 
@@ -145,6 +148,7 @@ pub struct Bindings {
     copy_text: Binding,
     copy_image: Binding,
     region: Binding,
+    continuous: Binding,
 }
 
 impl Bindings {
@@ -156,6 +160,7 @@ impl Bindings {
             Action::CopyText => self.copy_text,
             Action::CopyImage => self.copy_image,
             Action::Region => self.region,
+            Action::Continuous => self.continuous,
         }
     }
 
@@ -167,6 +172,7 @@ impl Bindings {
             Action::CopyText => &mut self.copy_text,
             Action::CopyImage => &mut self.copy_image,
             Action::Region => &mut self.region,
+            Action::Continuous => &mut self.continuous,
         } = binding;
     }
 
@@ -260,6 +266,7 @@ impl Bindings {
             copy_text,
             copy_image,
             region,
+            continuous: Binding::default(),
         };
         // 旧版では個別に判定した主キーを、以前の消費順に合わせて解決する。
         let precedence = [
@@ -556,14 +563,19 @@ impl Keyboard {
     }
 
     pub fn armed(&self) -> bool {
-        [Action::CopyText, Action::CopyImage, Action::Region]
-            .into_iter()
-            .any(|action| {
-                let binding = self.bindings.get(action);
-                binding.enabled
-                    && binding.modifiers != [Side::None; 4]
-                    && binding.modifiers_match(|key| self.down[key as usize])
-            })
+        [
+            Action::CopyText,
+            Action::CopyImage,
+            Action::Region,
+            Action::Continuous,
+        ]
+        .into_iter()
+        .any(|action| {
+            let binding = self.bindings.get(action);
+            binding.enabled
+                && binding.modifiers != [Side::None; 4]
+                && binding.modifiers_match(|key| self.down[key as usize])
+        })
     }
 
     pub fn configure(&mut self, bindings: Bindings) {
@@ -610,6 +622,28 @@ impl Keyboard {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn continuous_key_conflict_and_repeat() {
+        let mut b = Bindings::from_config(&Config::default());
+        assert!(!b.get(Action::Continuous).enabled);
+        b.set(Action::Continuous, b.get(Action::Region));
+        assert!(b.validated().is_err());
+        b.set(
+            Action::Continuous,
+            Binding {
+                enabled: true,
+                key: 0x78,
+                ..Default::default()
+            },
+        );
+        let b = b.validated().unwrap();
+        let mut k = Keyboard::default();
+        k.configure(b);
+        assert_eq!(k.event(0x78, false, true).trigger, Some(Action::Continuous));
+        assert!(k.event(0x78, false, true).trigger.is_none());
+        k.event(0x78, true, true);
+        assert_eq!(k.event(0x78, false, true).trigger, Some(Action::Continuous));
+    }
 
     #[test]
     fn instant_copy_normalizes_jis_scans_without_merging_the_keypad() {

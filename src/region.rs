@@ -22,6 +22,7 @@ mod drag;
 use drag::Drag;
 
 struct SelState {
+    continuous: bool,
     main_hwnd: isize,
     origin: (i32, i32), // 仮想スクリーン原点
     size: (i32, i32),
@@ -65,7 +66,7 @@ pub fn cancel_if_escape_pressed() -> bool {
 }
 
 /// 範囲指定オーバーレイを開始する
-pub fn start(instance: HINSTANCE, main_hwnd: HWND) {
+pub fn start(instance: HINSTANCE, main_hwnd: HWND, continuous: bool) {
     unsafe {
         if is_open() {
             let h = hwnd();
@@ -95,6 +96,7 @@ pub fn start(instance: HINSTANCE, main_hwnd: HWND) {
 
         STATE.with(|s| {
             *s.borrow_mut() = Some(SelState {
+                continuous,
                 main_hwnd: main_hwnd.0 as isize,
                 origin: (vx, vy),
                 size: (vw, vh),
@@ -183,7 +185,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         let _ = PostMessageW(
                             Some(HWND(st.main_hwnd as *mut _)),
                             crate::app_state::WM_APP_REGION,
-                            WPARAM(0),
+                            WPARAM(st.continuous as usize),
                             LPARAM(Box::into_raw(rect) as isize),
                         );
                     }

@@ -235,11 +235,11 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
         match outcome.trigger {
             Some(Action::CopyText) => post_copy(Kind::Text),
             Some(Action::CopyImage) => post_copy(Kind::Image),
-            Some(Action::Region) => unsafe {
+            Some(action @ (Action::Region | Action::Continuous)) => unsafe {
                 let _ = PostMessageW(
                     Some(HWND(MAIN.load(Ordering::Acquire) as *mut _)),
                     WM_REGION_SHORTCUT,
-                    WPARAM(0),
+                    WPARAM((action == Action::Continuous) as usize),
                     LPARAM(0),
                 );
             },

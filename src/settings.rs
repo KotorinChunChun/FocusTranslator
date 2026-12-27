@@ -326,7 +326,7 @@ fn build_controls(h: HWND, inst: HINSTANCE) {
     operation_keys::build(h, inst);
     let lx = 22;
     let cx = lx + 200;
-    let y = operation_keys::PAGE_TOP + 253;
+    let y = operation_keys::PAGE_TOP + 283;
     checkbox(h, inst, "翻訳時に領域を表示", lx, y, 220, IDC_DETECT_MODE);
     checkbox(
         h,

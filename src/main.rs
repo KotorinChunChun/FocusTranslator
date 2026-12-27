@@ -18,6 +18,7 @@ mod gpu_detect;
 mod image_edit;
 mod image_preview;
 mod input_dialog;
+mod live;
 mod llama_install;
 mod llama_server;
 mod llama_variant_dialog;

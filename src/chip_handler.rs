@@ -72,6 +72,7 @@ fn current_prompt_image() -> Option<crate::worker::PromptImage> {
 /// チップのどちらも、OCRを介さずテキストをそのまま採用する点で同じ形になるため共用する。
 fn adopt_text_and_retranslate(text: String, cur_tr: String, recog_id: Option<i64>, main: isize) {
     let new_gen = with_app(|app| {
+        app.live = Default::default();
         app.generation += 1;
         app.mode = Mode::Pinned;
         app.source = text.clone();
@@ -105,6 +106,7 @@ fn adopt_text_and_retranslate(text: String, cur_tr: String, recog_id: Option<i64
 /// 戻り値は新しい世代番号と、翻訳エンジン・メインHWND・アンカー位置。
 fn begin_fresh_session(status: &str) -> Option<(u64, String, isize, (i32, i32))> {
     with_app(|app| {
+        app.live = Default::default();
         app.generation += 1;
         app.mode = Mode::Pinned;
         // 対象アプリ・UIA・選択・保持画像・ログIDをすべて破棄する

@@ -74,7 +74,7 @@ fn post(main: isize, generation: u64, msg: WorkerMsg) {
     }
 }
 
-fn init_com() {
+pub(crate) fn init_com() {
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
     }
