@@ -69,6 +69,7 @@ pub struct App {
     pub generation: u64,
     hold: bool,
     wait_for_hold_release: bool,
+    menu_esc: bool,
     pub mode: Mode,
     /// サイクル開始時のカーソル位置(行逸脱監視用)
     pub origin: POINT,
@@ -80,6 +81,7 @@ pub struct App {
     pub badge: Option<String>,
     pub copy_notice: Option<(String, std::time::Instant)>,
     pub cur_ocr: String,
+    pub ocr_profile: String,
     pub cur_tr: String,
     pub last_img: Option<Arc<capture::Captured>>,
     /// 保持画像の行選択モード (再OCR時に同じモードで認識する)
@@ -203,6 +205,7 @@ pub fn init(cfg: Config, instance: HINSTANCE, main: HWND, overlay: HWND) {
             generation: 0,
             hold: false,
             wait_for_hold_release: false,
+            menu_esc: false,
             mode: Mode::Idle,
             hold_start: None,
             origin: POINT::default(),
@@ -213,6 +216,7 @@ pub fn init(cfg: Config, instance: HINSTANCE, main: HWND, overlay: HWND) {
             badge: None,
             copy_notice: None,
             cur_ocr,
+            ocr_profile: String::new(),
             cur_tr,
             last_img: None,
             last_focus: crate::ocr::Focus::All,
@@ -319,6 +323,7 @@ pub unsafe extern "system" fn wndproc(
         WM_APP_CHIP => {
             match wparam.0 {
                 overlay::CHIP_DISPLAY => continuous::display_menu(),
+                engine::choices::INPUT => change_view(|v| v.expanded = !v.expanded),
                 overlay::CHIP_START => {
                     with_app(continuous::start_continuous);
                 }
@@ -462,6 +467,11 @@ pub fn tick() {
         let down = held && !app.wait_for_hold_release;
         let esc = unsafe { (GetAsyncKeyState(VK_ESCAPE.0 as i32) as u16 & 0x8000) != 0 };
 
+        if esc && (app.menu_esc || overlay::dismiss_menu(app.overlay)) {
+            app.menu_esc = true;
+            return None;
+        }
+        app.menu_esc = false;
         // ピン留め中は前面ウィンドウに依存せずESCで閉じる。
         if app.mode == Mode::Pinned && esc {
             close_overlay(app);
@@ -700,6 +710,7 @@ pub fn handle_worker(generation: u64, lparam: LPARAM) {
                 if let Some(e) = engine {
                     app.cur_ocr = e;
                 }
+                app.ocr_profile = app.cfg.active_api_profile.clone();
                 app.last_img = img;
                 app.last_focus = focus;
                 app.last_full_img = full_img;
@@ -907,46 +918,60 @@ pub fn reload_config(hwnd: HWND) {
     });
 }
 
+/// 最後に保存された設定のうち結果画面の項目だけを変更する。
+pub fn change_view(change: impl FnOnce(&mut engine::choices::ResultView)) {
+    with_app(|a| {
+        if a.mode == Mode::Idle || a.busy || a.live.retained || overlay::is_editing_image() {
+            return;
+        }
+        let mut cfg = Config::load();
+        change(&mut cfg.result_view);
+        if cfg.try_save().is_ok() {
+            a.cfg.result_view = cfg.result_view;
+            a.mode = Mode::Pinned;
+            a.scroll_y = 0;
+        } else {
+            a.status = Some("表示設定を保存できませんでした".into());
+        }
+        sync_overlay(a);
+    });
+}
+
 /// App の状態をオーバーレイへ反映
 pub fn sync_overlay(app: &mut App) {
-    let mut ocr_keys = Vec::new();
-    let mut ocr_labels = Vec::new();
-    let mut ocr_enabled = Vec::new();
-    for (i, k) in engine::OCR_KEYS.iter().enumerate() {
-        if *k != "llm" {
-            ocr_keys.push(k.to_string());
-            ocr_labels.push(engine::OCR_LABELS[i].to_string());
-            ocr_enabled.push(app.cfg.engine_available(k));
-        }
-    }
-    for prof in app.cfg.ready_api_profiles() {
-        ocr_keys.push(prof.name.clone());
-        ocr_labels.push(prof.name.clone());
-        ocr_enabled.push(true);
-    }
-    let mut tr_keys = Vec::new();
-    let mut tr_labels = Vec::new();
-    let mut tr_enabled = Vec::new();
-    for (i, k) in engine::TR_KEYS.iter().enumerate() {
-        if *k != "llm" {
-            tr_keys.push(k.to_string());
-            tr_labels.push(engine::TR_LABELS[i].to_string());
-            tr_enabled.push(app.cfg.engine_available(k));
-        }
-    }
-    for prof in app.cfg.ready_api_profiles() {
-        tr_keys.push(prof.name.clone());
-        tr_labels.push(prof.name.clone());
-        tr_enabled.push(true);
-    }
-    let explain_keys: Vec<String> = app
+    use engine::choices::{Group, choices};
+    let shown = app.results.current.as_ref().filter(|r| !r.text.is_empty());
+    let ready: Vec<_> = app
         .cfg
         .ready_api_profiles()
-        .map(|p| p.name.clone())
+        .map(|p| p.name.as_str())
         .collect();
-    let explain_labels = explain_keys.clone();
-    let explain_enabled = vec![true; explain_keys.len()];
-    let shown = app.results.current.as_ref().filter(|r| !r.text.is_empty());
+    let ocr_llm = app.cur_ocr == "llm";
+    let ocr = if app.via_uia || app.via_clipboard {
+        ""
+    } else if ocr_llm {
+        &app.ocr_profile
+    } else {
+        &app.cur_ocr
+    };
+    let (tr, tr_llm) = match shown {
+        Some(r) if r.heading.is_some() => ("", false),
+        Some(r) => (
+            r.profile.as_deref().unwrap_or(&r.engine),
+            r.profile.is_some(),
+        ),
+        None if app.cur_tr == "llm" => (app.cfg.active_api_profile.as_str(), true),
+        None => (app.cur_tr.as_str(), false),
+    };
+    let engines = if app.live.retained {
+        Default::default()
+    } else {
+        [
+            choices(&app.cfg, Group::Ocr, ocr, ocr_llm, &ready),
+            choices(&app.cfg, Group::Translate, tr, tr_llm, &ready),
+            choices(&app.cfg, Group::Explain, &app.explain_profile, true, &ready),
+        ]
+    };
     let content = OverlayContent {
         display: app.cfg.display,
         can_monitor: app.live.target.is_some(),
@@ -980,30 +1005,11 @@ pub fn sync_overlay(app: &mut App) {
             None
         },
         explain_engine: app.explain_profile.clone(),
-        explain_keys,
-        explain_labels,
-        explain_enabled,
-        cur_explain_chip_key: app.explain_profile.clone(),
+        engines,
+        expanded: app.cfg.result_view.expanded,
+        all: app.cfg.result_view.all,
         via_uia: app.via_uia,
         via_clipboard: app.via_clipboard,
-        ocr_keys,
-        ocr_labels,
-        ocr_enabled,
-        cur_ocr_chip_key: if app.cur_ocr == "llm" {
-            app.cfg.active_api_profile.clone()
-        } else {
-            app.cur_ocr.clone()
-        },
-        tr_keys,
-        tr_labels,
-        tr_enabled,
-        cur_tr_chip_key: if let Some(r) = shown {
-            r.profile.clone().unwrap_or_else(|| r.engine.clone())
-        } else if app.cur_tr == "llm" {
-            app.cfg.active_api_profile.clone()
-        } else {
-            app.cur_tr.clone()
-        },
         explanation: app.explanation.clone(),
         explaining: app.explaining,
         ocr_pending: app.ocr_pending,

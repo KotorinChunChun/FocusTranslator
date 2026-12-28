@@ -199,12 +199,14 @@ pub fn receive(a: &mut App) {
 // メニューのメッセージループ中はAppの借用を保持しない。
 pub fn display_menu() {
     use windows::Win32::UI::WindowsAndMessaging::*;
-    let Some((hwnd, d, running, local)) = with_app(|a| {
+    let Some((hwnd, d, running, local, all, retained)) = with_app(|a| {
         (
             a.main,
             a.cfg.display,
             a.live.monitor.is_some(),
             live::explainer(&a.cfg).is_some(),
+            a.cfg.result_view.all,
+            a.live.retained,
         )
     }) else {
         return;
@@ -240,6 +242,10 @@ pub fn display_menu() {
             d.auto,
             local || d.auto,
         );
+        if !retained {
+            let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
+            add(7, "すべての候補を表示", all, true);
+        }
         if running {
             let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
             for n in [100, 200, 500, 1000] {
@@ -269,6 +275,10 @@ pub fn display_menu() {
         let _ = DestroyMenu(menu);
         choice.0
     };
+    if id == 7 {
+        change_view(|v| v.all = !v.all);
+        return;
+    }
     if id == 0 {
         return;
     }

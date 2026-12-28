@@ -1,6 +1,7 @@
 // エンジンID・ラベル定数 (SPEC v0.3)
 // OCR/翻訳エンジンの識別キー・表示ラベルを一元管理する。
 // overlay.rs, app_state.rs, chip_handler.rs など複数モジュールから参照される。
+pub mod choices;
 use crate::config::Config;
 
 /// OCRエンジンのキー配列 (チップボタンのID算出に使用)

@@ -265,6 +265,7 @@ impl DisplayOptions {
 #[serde(default)]
 pub struct Config {
     pub display: DisplayOptions,
+    pub result_view: crate::engine::choices::ResultView,
     /// ホールドキー(1つ目): "なし" | "Ctrl" | "LCtrl" | "RCtrl" | "Shift" | "LShift" |
     /// "RShift" | "Alt" | "LAlt" | "RAlt" | "Win" | "LWin" | "RWin" | "F8"
     pub hold_key: String,
@@ -549,6 +550,7 @@ impl Default for Config {
     fn default() -> Self {
         Config {
             display: DisplayOptions::default(),
+            result_view: Default::default(),
             hold_key: "RCtrl".into(),
             hold_key2: "なし".into(),
             text_capture_key: "F8".into(),

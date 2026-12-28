@@ -2,13 +2,14 @@
 // OverlayContent からボタン・テキストの配置を計算し、Layout を返す。
 // overlay.rs の描画 (paint) とウィンドウ管理から分離して可読性を高める。
 use crate::engine;
+use crate::engine::choices::{self, Group, INPUT};
 use crate::overlay::{
     CHIP_CLIPBOARD, CHIP_CLOSE, CHIP_COPY, CHIP_COPY_INFO, CHIP_COPY_SRC, CHIP_COPY_TR,
     CHIP_COPY_UIA_JSON, CHIP_EDIT_APPLY, CHIP_EDIT_CANCEL, CHIP_EDIT_ERASE, CHIP_EDIT_EXP,
     CHIP_EDIT_LASSO, CHIP_EDIT_RECT, CHIP_EDIT_RESET, CHIP_EDIT_RESTORE_FULL, CHIP_EDIT_SRC,
-    CHIP_EDIT_TR, CHIP_EDIT_UNDO, CHIP_EXPLAIN, CHIP_EXPLAIN_BASE, CHIP_HELP, CHIP_IMAGE,
-    CHIP_OCR_BASE, CHIP_OPEN_LOG, CHIP_PIN, CHIP_SELECTED_TEXT, CHIP_SETTINGS, CHIP_SWAP_LANG,
-    CHIP_TOGGLE_TR, CHIP_TR_BASE, CHIP_UIA_NODE_BASE, EditTool, OverlayContent,
+    CHIP_EDIT_TR, CHIP_EDIT_UNDO, CHIP_EXPLAIN, CHIP_HELP, CHIP_IMAGE, CHIP_OPEN_LOG, CHIP_PIN,
+    CHIP_SELECTED_TEXT, CHIP_SETTINGS, CHIP_SWAP_LANG, CHIP_TOGGLE_TR, CHIP_UIA_NODE_BASE,
+    EditTool, OverlayContent,
 };
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -381,35 +382,55 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             row_h
         };
 
-        let chip_row = |items: &mut Vec<Item>,
-                        y: &mut i32,
-                        keys: &[String],
-                        labels: &[String],
-                        cur: &str,
-                        enabled: &[bool],
-                        base: usize,
-                        need_w: &mut i32| {
-            let mut x = PAD;
-            for (i, lab) in labels.iter().enumerate() {
-                let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
-                let w = cw + 18;
-                items.push(Item::Chip {
-                    rect: RECT {
-                        left: x,
-                        top: *y,
-                        right: x + w,
-                        bottom: *y + CHIP_H,
-                    },
-                    label: lab.to_string(),
-                    id: base + i,
-                    active: keys[i] == cur,
-                    enabled: enabled[i],
-                });
-                x += w + 6;
-            }
-            *need_w = (*need_w).max(x + PAD - 6);
-            *y += CHIP_H + 6;
-        };
+        // 行末の反転・編集ボタンの領域を先に確保。長い候補も元のIDのまま折り返す。
+        let chip_row =
+            |items: &mut Vec<Item>, y: &mut i32, group: Group, reserve: i32, need_w: &mut i32| {
+                let rows = &content.engines[group as usize];
+                let mut x = PAD;
+                let right = PAD + MAXW - reserve;
+                let mut place = |label: String, id: usize, active: bool, enabled: bool| {
+                    let (label, cw, _) = ellipsize_single_line(hdc, &label, FONT_CHIP, active, 200);
+                    let width = cw + 20;
+                    if x > PAD && x + width > right {
+                        x = PAD;
+                        *y += CHIP_H + 5;
+                    }
+                    items.push(Item::Chip {
+                        rect: RECT {
+                            left: x,
+                            top: *y,
+                            right: x + width,
+                            bottom: *y + CHIP_H,
+                        },
+                        label,
+                        id,
+                        active,
+                        enabled,
+                    });
+                    x += width + 6;
+                };
+                for i in choices::visible(rows, content.all) {
+                    let r = &rows[i];
+                    let badge = if r.active {
+                        "✓ "
+                    } else if r.rank.is_some() {
+                        "★ "
+                    } else {
+                        ""
+                    };
+                    place(
+                        format!("{badge}{}", r.label),
+                        group.chip(i),
+                        r.active,
+                        r.available,
+                    );
+                }
+                if !content.all {
+                    place("その他 ▾".into(), group.more(), false, !rows.is_empty());
+                }
+                *need_w = (*need_w).max(MAXW + 2 * PAD);
+                *y += CHIP_H + 6;
+            };
 
         // システムメッセージ行 (テキスト ＋ 右端に[使い方][設定][ログを開く])
         // アプリ名 (APP_SHORT_NAME) を常時タイトルとして表示し、状態メッセージがあれば
@@ -537,213 +558,267 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 || content.clipboard_kind != crate::util::ClipboardKind::None)
         {
             let block_start = y;
-            // UIAノード詳細JSONがあるとき (=UIA経路) は、アプリ情報コピーの隣に
-            // 詳細コピーボタンを並べる (SPECv0.5.4 §7)。
-            let info_chips: Vec<(&str, usize, bool)> = if content.uia_json.is_empty() {
-                vec![("📋", CHIP_COPY_INFO, true)]
-            } else {
-                vec![
-                    ("📋", CHIP_COPY_INFO, true),
-                    ("詳細📋", CHIP_COPY_UIA_JSON, true),
-                ]
-            };
-            let hh = heading_row(
-                &mut items,
-                y,
-                "【入力内容】",
-                thm.accent_info,
-                &info_chips,
-                &mut need_w,
-            );
-            y += hh + 4;
-
-            // 【アプリケーション】行
-            if !content.app_title.is_empty() {
-                let cap_w = if content.has_image {
-                    let (cw, _) = measure(hdc, "キャプチャ画像", FONT_CHIP, false, 200);
-                    cw + 20
+            if !content.expanded && content.edit.is_none() {
+                let app = if content.app_exe.is_empty() {
+                    &content.app_title
                 } else {
-                    0
+                    &content.app_exe
                 };
-                let (sel_cw, _) = measure(hdc, "選択中の文字列", FONT_CHIP, false, 200);
-                let sel_w = sel_cw + 20;
-                // 「コピー中の内容」ボタン分の幅も確保する (SPECv0.5.4 §20)
-                let (clip_cw, _) = measure(hdc, "コピー中の内容", FONT_CHIP, false, 200);
-                let clip_w = clip_cw + 20;
-                let btns_w = clip_w + 6 + sel_w + 6 + if cap_w > 0 { cap_w + 6 } else { 0 };
-                let reserve = btns_w + 12 + CLOSE_SIZE * 2 + 14;
-                let avail = (MAXW - reserve).max(80);
-                // 実行ファイル名を先に、続けてウィンドウタイトルを同じ行に併記する (SPECv0.5.4 §9)。
-                let body = if content.app_exe.is_empty() {
-                    content.app_title.clone()
-                } else {
-                    format!("{}　{}", content.app_exe, content.app_title)
-                };
-                let base = "アプリケーション：";
-                let mut info = format!("{base}{body}");
-                let (mut tw, th) = measure(hdc, &info, FONT_INFO, false, 4000);
-                if tw > avail {
-                    let budget =
-                        ((avail as f32 / tw.max(1) as f32) * body.chars().count() as f32) as usize;
-                    info = format!(
-                        "{base}{}",
-                        crate::util::truncate_chars(&body, budget.max(4))
-                    );
-                    let (tw2, _) = measure(hdc, &info, FONT_INFO, false, 4000);
-                    tw = tw2;
-                }
-                let row_h = th.max(CHIP_H);
-                let text_y = y + (row_h - th) / 2;
-                items.push(Item::Text {
+                let node = content
+                    .uia_nodes
+                    .last()
+                    .map(|n| n.label.as_str())
+                    .unwrap_or("");
+                let summary = [app.as_str(), node]
+                    .into_iter()
+                    .filter(|s| !s.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("  ›  ");
+                let label = "▸ 入力内容";
+                let (cw, _) = measure_single_line(hdc, label, FONT_CHIP, false);
+                let end = PAD + cw + 20;
+                items.push(Item::Chip {
                     rect: RECT {
                         left: PAD,
-                        top: text_y,
-                        right: PAD + tw + 4,
-                        bottom: text_y + th,
+                        top: y,
+                        right: end,
+                        bottom: y + CHIP_H,
                     },
-                    text: info,
+                    label: label.into(),
+                    id: INPUT,
+                    active: false,
+                    enabled: true,
+                });
+                let (text, _, _) =
+                    ellipsize_single_line(hdc, &summary, FONT_INFO, false, MAXW - end - 10);
+                items.push(Item::Text {
+                    rect: RECT {
+                        left: end + 10,
+                        top: y + 4,
+                        right: PAD + MAXW,
+                        bottom: y + CHIP_H,
+                    },
+                    text,
                     size: FONT_INFO,
-                    color: thm.text,
+                    color: thm.chip_text,
                     bold: false,
                     mono: false,
                 });
-                app_row_cap_btn = Some((cap_w, sel_w, y));
-                need_w = need_w.max(PAD + tw + 12 + btns_w + PANEL_MARGIN + 6);
-                y += row_h + 4;
-            }
+                need_w = need_w.max(MAXW + PAD * 2);
+                y += CHIP_H;
+            } else {
+                // UIAノード詳細JSONがあるとき (=UIA経路) は、アプリ情報コピーの隣に
+                // 詳細コピーボタンを並べる (SPECv0.5.4 §7)。
+                let mut info_chips: Vec<(&str, usize, bool)> = if content.uia_json.is_empty() {
+                    vec![("📋", CHIP_COPY_INFO, true)]
+                } else {
+                    vec![
+                        ("📋", CHIP_COPY_INFO, true),
+                        ("詳細📋", CHIP_COPY_UIA_JSON, true),
+                    ]
+                };
+                if content.edit.is_none() {
+                    info_chips.insert(0, ("▴ 折りたたむ", INPUT, true));
+                }
+                let hh = heading_row(
+                    &mut items,
+                    y,
+                    "入力内容",
+                    thm.accent_info,
+                    &info_chips,
+                    &mut need_w,
+                );
+                y += hh + 4;
 
-            // UIAパスの各ノードをボタン化。ネストが深く1行に収まらない場合は
-            // ウィンドウ幅(MAXW)を広げず複数行に折り返す (SPECv0.4.8追補)。
-            if !content.uia_nodes.is_empty() {
-                let mut x = PAD;
-                let mut max_x = PAD;
-                for (i, node) in content.uia_nodes.iter().enumerate() {
-                    let node_text = node.text.trim();
-                    let has_text = !node_text.is_empty();
-                    let lab = if has_text {
-                        crate::util::truncate_chars(node_text, 10)
+                // 【アプリケーション】行
+                if !content.app_title.is_empty() {
+                    let cap_w = if content.has_image {
+                        let (cw, _) = measure(hdc, "キャプチャ画像", FONT_CHIP, false, 200);
+                        cw + 20
                     } else {
-                        node.label.clone()
+                        0
                     };
-                    let (cw, _) = measure(hdc, &lab, FONT_CHIP, false, 600);
-                    let chip_w = cw + 18;
-
-                    let sep = "＞";
-                    let (sep_w, sep_h) = measure(hdc, sep, FONT_CHIP, false, 40);
-                    let needs_sep = i > 0;
-                    let item_w = chip_w + if needs_sep { sep_w + 6 } else { 0 };
-
-                    // 行末に収まらなければ次行へ折り返す。行頭の「＞」は描画しない。
-                    if x > PAD && x + item_w > PAD + MAXW {
-                        x = PAD;
-                        y += CHIP_H + 6;
+                    let (sel_cw, _) = measure(hdc, "選択中の文字列", FONT_CHIP, false, 200);
+                    let sel_w = sel_cw + 20;
+                    // 「コピー中の内容」ボタン分の幅も確保する (SPECv0.5.4 §20)
+                    let (clip_cw, _) = measure(hdc, "コピー中の内容", FONT_CHIP, false, 200);
+                    let clip_w = clip_cw + 20;
+                    let btns_w = clip_w + 6 + sel_w + 6 + if cap_w > 0 { cap_w + 6 } else { 0 };
+                    let reserve = btns_w + 12 + CLOSE_SIZE * 2 + 14;
+                    let avail = (MAXW - reserve).max(80);
+                    // 実行ファイル名を先に、続けてウィンドウタイトルを同じ行に併記する (SPECv0.5.4 §9)。
+                    let body = if content.app_exe.is_empty() {
+                        content.app_title.clone()
+                    } else {
+                        format!("{}　{}", content.app_exe, content.app_title)
+                    };
+                    let base = "アプリケーション：";
+                    let mut info = format!("{base}{body}");
+                    let (mut tw, th) = measure(hdc, &info, FONT_INFO, false, 4000);
+                    if tw > avail {
+                        let budget = ((avail as f32 / tw.max(1) as f32)
+                            * body.chars().count() as f32)
+                            as usize;
+                        info = format!(
+                            "{base}{}",
+                            crate::util::truncate_chars(&body, budget.max(4))
+                        );
+                        let (tw2, _) = measure(hdc, &info, FONT_INFO, false, 4000);
+                        tw = tw2;
                     }
+                    let row_h = th.max(CHIP_H);
+                    let text_y = y + (row_h - th) / 2;
+                    items.push(Item::Text {
+                        rect: RECT {
+                            left: PAD,
+                            top: text_y,
+                            right: PAD + tw + 4,
+                            bottom: text_y + th,
+                        },
+                        text: info,
+                        size: FONT_INFO,
+                        color: thm.text,
+                        bold: false,
+                        mono: false,
+                    });
+                    app_row_cap_btn = Some((cap_w, sel_w, y));
+                    need_w = need_w.max(PAD + tw + 12 + btns_w + PANEL_MARGIN + 6);
+                    y += row_h + 4;
+                }
 
-                    if needs_sep && x > PAD {
-                        let sy = y + (CHIP_H - sep_h) / 2;
-                        items.push(Item::Text {
+                // UIAパスの各ノードをボタン化。ネストが深く1行に収まらない場合は
+                // ウィンドウ幅(MAXW)を広げず複数行に折り返す (SPECv0.4.8追補)。
+                if !content.uia_nodes.is_empty() {
+                    let mut x = PAD;
+                    let mut max_x = PAD;
+                    for (i, node) in content.uia_nodes.iter().enumerate() {
+                        let node_text = node.text.trim();
+                        let has_text = !node_text.is_empty();
+                        let lab = if has_text {
+                            crate::util::truncate_chars(node_text, 10)
+                        } else {
+                            node.label.clone()
+                        };
+                        let (cw, _) = measure(hdc, &lab, FONT_CHIP, false, 600);
+                        let chip_w = cw + 18;
+
+                        let sep = "＞";
+                        let (sep_w, sep_h) = measure(hdc, sep, FONT_CHIP, false, 40);
+                        let needs_sep = i > 0;
+                        let item_w = chip_w + if needs_sep { sep_w + 6 } else { 0 };
+
+                        // 行末に収まらなければ次行へ折り返す。行頭の「＞」は描画しない。
+                        if x > PAD && x + item_w > PAD + MAXW {
+                            x = PAD;
+                            y += CHIP_H + 6;
+                        }
+
+                        if needs_sep && x > PAD {
+                            let sy = y + (CHIP_H - sep_h) / 2;
+                            items.push(Item::Text {
+                                rect: RECT {
+                                    left: x,
+                                    top: sy,
+                                    right: x + sep_w,
+                                    bottom: sy + sep_h,
+                                },
+                                text: sep.to_string(),
+                                size: FONT_CHIP,
+                                color: thm.label,
+                                bold: false,
+                                mono: false,
+                            });
+                            x += sep_w + 6;
+                        }
+
+                        items.push(Item::Chip {
                             rect: RECT {
                                 left: x,
-                                top: sy,
-                                right: x + sep_w,
-                                bottom: sy + sep_h,
+                                top: y,
+                                right: x + chip_w,
+                                bottom: y + CHIP_H,
                             },
-                            text: sep.to_string(),
-                            size: FONT_CHIP,
-                            color: thm.label,
-                            bold: false,
-                            mono: false,
+                            label: lab,
+                            id: CHIP_UIA_NODE_BASE + i,
+                            active: has_text && node_text == content.source.trim(),
+                            enabled: has_text,
                         });
-                        x += sep_w + 6;
+                        x += chip_w + 6;
+                        max_x = max_x.max(x);
                     }
-
-                    items.push(Item::Chip {
-                        rect: RECT {
-                            left: x,
-                            top: y,
-                            right: x + chip_w,
-                            bottom: y + CHIP_H,
-                        },
-                        label: lab,
-                        id: CHIP_UIA_NODE_BASE + i,
-                        active: has_text && node_text == content.source.trim(),
-                        enabled: has_text,
-                    });
-                    x += chip_w + 6;
-                    max_x = max_x.max(x);
+                    need_w = need_w.max((max_x + PAD - 6).min(MAXW + PAD));
+                    y += CHIP_H + 6;
                 }
-                need_w = need_w.max((max_x + PAD - 6).min(MAXW + PAD));
-                y += CHIP_H + 6;
-            }
 
-            // アプリ名が無い場合のフォールバック
-            if content.app_title.is_empty()
-                && (content.has_image
-                    || content.selected_text.is_some()
-                    || content.clipboard_kind != crate::util::ClipboardKind::None)
-            {
-                let mut x = PAD;
-                let has_selection = content
-                    .selected_text
-                    .as_deref()
-                    .is_some_and(|s| !s.trim().is_empty());
-                // 「コピー中の内容」を左端に置く (SPECv0.5.4 §20)。内容が無ければグレーアウト。
+                // アプリ名が無い場合のフォールバック
+                if content.app_title.is_empty()
+                    && (content.has_image
+                        || content.selected_text.is_some()
+                        || content.clipboard_kind != crate::util::ClipboardKind::None)
                 {
-                    let lab = "コピー中の内容";
-                    let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
-                    let chip_w = cw + 20;
-                    items.push(Item::Chip {
-                        rect: RECT {
-                            left: x,
-                            top: y,
-                            right: x + chip_w,
-                            bottom: y + CHIP_H,
-                        },
-                        label: lab.to_string(),
-                        id: CHIP_CLIPBOARD,
-                        active: false,
-                        enabled: content.clipboard_kind != crate::util::ClipboardKind::None
-                            && !content.busy,
-                    });
-                    x += chip_w + 6;
+                    let mut x = PAD;
+                    let has_selection = content
+                        .selected_text
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty());
+                    // 「コピー中の内容」を左端に置く (SPECv0.5.4 §20)。内容が無ければグレーアウト。
+                    {
+                        let lab = "コピー中の内容";
+                        let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
+                        let chip_w = cw + 20;
+                        items.push(Item::Chip {
+                            rect: RECT {
+                                left: x,
+                                top: y,
+                                right: x + chip_w,
+                                bottom: y + CHIP_H,
+                            },
+                            label: lab.to_string(),
+                            id: CHIP_CLIPBOARD,
+                            active: false,
+                            enabled: content.clipboard_kind != crate::util::ClipboardKind::None
+                                && !content.busy,
+                        });
+                        x += chip_w + 6;
+                    }
+                    if content.selected_text.is_some() {
+                        let lab = "選択中の文字列";
+                        let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
+                        let chip_w = cw + 20;
+                        items.push(Item::Chip {
+                            rect: RECT {
+                                left: x,
+                                top: y,
+                                right: x + chip_w,
+                                bottom: y + CHIP_H,
+                            },
+                            label: lab.to_string(),
+                            id: CHIP_SELECTED_TEXT,
+                            active: has_selection
+                                && content.selected_text.as_deref().map(str::trim)
+                                    == Some(content.source.trim()),
+                            enabled: has_selection && !content.busy,
+                        });
+                        x += chip_w + 6;
+                    }
+                    if content.has_image {
+                        let lab = "キャプチャ画像";
+                        let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
+                        items.push(Item::Chip {
+                            rect: RECT {
+                                left: x,
+                                top: y,
+                                right: x + cw + 20,
+                                bottom: y + CHIP_H,
+                            },
+                            label: lab.to_string(),
+                            id: CHIP_IMAGE,
+                            active: content.edit.is_some(),
+                            enabled: true,
+                        });
+                    }
+                    y += CHIP_H + 4;
                 }
-                if content.selected_text.is_some() {
-                    let lab = "選択中の文字列";
-                    let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
-                    let chip_w = cw + 20;
-                    items.push(Item::Chip {
-                        rect: RECT {
-                            left: x,
-                            top: y,
-                            right: x + chip_w,
-                            bottom: y + CHIP_H,
-                        },
-                        label: lab.to_string(),
-                        id: CHIP_SELECTED_TEXT,
-                        active: has_selection
-                            && content.selected_text.as_deref().map(str::trim)
-                                == Some(content.source.trim()),
-                        enabled: has_selection && !content.busy,
-                    });
-                    x += chip_w + 6;
-                }
-                if content.has_image {
-                    let lab = "キャプチャ画像";
-                    let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
-                    items.push(Item::Chip {
-                        rect: RECT {
-                            left: x,
-                            top: y,
-                            right: x + cw + 20,
-                            bottom: y + CHIP_H,
-                        },
-                        label: lab.to_string(),
-                        id: CHIP_IMAGE,
-                        active: content.edit.is_some(),
-                        enabled: true,
-                    });
-                }
-                y += CHIP_H + 4;
             }
             y += 4;
             panel_spans.push((block_start, y, thm.accent_info));
@@ -758,7 +833,9 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             && (!content.source.is_empty() || content.has_image || content.ocr_pending)
         {
             let block_start = y;
-            let heading = if content.via_clipboard {
+            let heading = if !retained && !content.via_clipboard && !content.via_uia {
+                "原文".into()
+            } else if content.via_clipboard {
                 // クリップボードのテキスト取り込みはOCRを経ていない (SPECv0.5.4 §20)
                 "【取り込み結果 (クリップボード)】".to_string()
             } else if content.via_uia {
@@ -808,21 +885,7 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
 
             // UIA経路はOCRを行っていないため、どのOCRエンジンもアクティブ表示にしない
             if !retained {
-                let ocr_cur: &str = if content.via_uia {
-                    ""
-                } else {
-                    content.cur_ocr_chip_key.as_str()
-                };
-                chip_row(
-                    &mut items,
-                    &mut y,
-                    &content.ocr_keys,
-                    &content.ocr_labels,
-                    ocr_cur,
-                    &content.ocr_enabled,
-                    CHIP_OCR_BASE,
-                    &mut need_w,
-                );
+                chip_row(&mut items, &mut y, Group::Ocr, 0, &mut need_w);
             }
             let accent = thm.uia_badge;
             panel_spans.push((block_start, y, accent));
@@ -850,13 +913,24 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 && content.translation_heading.is_none()
                 && !content.source_lang.is_empty()
             {
-                let lab = format!("{}→{}", content.source_lang, content.target_lang);
+                let lang = |code: &str| match code {
+                    "ja" => "日本語".to_owned(),
+                    "en" => "英語".to_owned(),
+                    _ => code.to_owned(),
+                };
+                let lab = format!(
+                    "{} ⇄ {}",
+                    lang(&content.source_lang),
+                    lang(&content.target_lang)
+                );
                 let (cw, _) = measure(hdc, &lab, FONT_CHIP, false, 200);
                 need_w = need_w.max(PAD + 200 + cw + 18 + PANEL_MARGIN + 6);
                 swap_btn = Some((lab, cw + 18, 0)); // y will be updated later
             }
             let heading = if let Some(title) = &content.translation_heading {
                 format!("【{title}】")
+            } else if !retained {
+                "翻訳結果".to_owned()
             } else if content.cur_tr == "llm" {
                 if let Some(detail) = &content.tr_engine_detail {
                     format!("【翻訳結果(LLM:{})】", detail)
@@ -885,7 +959,13 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 y += hh + 4;
             }
 
-            let (tw, th) = measure(hdc, t, FONT_BODY, false, MAXW);
+            let tr_size = if compact || retained {
+                FONT_BODY
+            } else {
+                FONT_BODY + 2
+            };
+            let emphasize = !compact && !waiting && !retained;
+            let (tw, th) = measure(hdc, t, tr_size, emphasize, MAXW);
             let text_h = th.max(24);
             let rect = RECT {
                 left: PAD,
@@ -896,27 +976,19 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             items.push(Item::Text {
                 rect,
                 text: t.clone(),
-                size: FONT_BODY,
+                size: tr_size,
                 color: if waiting { thm.status } else { thm.text },
-                bold: false,
+                bold: emphasize,
                 mono: false,
             });
             y += text_h + 8;
             need_w = need_w.max(tw + PAD * 2 + 4);
 
             if !compact && !retained {
-                chip_row(
-                    &mut items,
-                    &mut y,
-                    &content.tr_keys,
-                    &content.tr_labels,
-                    &content.cur_tr_chip_key,
-                    &content.tr_enabled,
-                    CHIP_TR_BASE,
-                    &mut need_w,
-                );
+                let reserve = swap_btn.as_ref().map_or(0, |(_, bw, _)| bw + 8);
+                chip_row(&mut items, &mut y, Group::Translate, reserve, &mut need_w);
                 if let Some((_, _, ref mut by)) = swap_btn {
-                    *by = y - CHIP_H;
+                    *by = y - CHIP_H - 3;
                 }
             }
             panel_spans.push((block_start, y, thm.accent_tr));
@@ -926,7 +998,9 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
         // 【解説】ブロック
         if content.display.explanation {
             let block_start = y;
-            let heading = if content.explanation.is_some() {
+            let heading = if !retained {
+                "解説".to_owned()
+            } else if content.explanation.is_some() {
                 if content.explain_engine.is_empty() {
                     "【解説結果】".to_string()
                 } else {
@@ -1118,23 +1192,12 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
             // 解説チップ: OCR/翻訳と同様、呼び出し可能なLLMプロファイル1つにつき1ボタン (SPECv0.5.2追補)。
             // クリックしたプロファイルの既定解説プロンプトをそのまま送信する。
             if !retained {
-                let explain_chip_y = y;
-                chip_row(
-                    &mut items,
-                    &mut y,
-                    &content.explain_keys,
-                    &content.explain_labels,
-                    &content.cur_explain_chip_key,
-                    &content.explain_enabled,
-                    CHIP_EXPLAIN_BASE,
-                    &mut need_w,
-                );
-
-                // プロンプトを編集してから送信するボタン: プロファイルチップと同じ行の右端に固定配置する
                 {
-                    let lab = "解説プロンプトを編集して送信";
-                    let (cw, _) = measure(hdc, lab, FONT_CHIP, false, 200);
+                    let lab = "プロンプトを編集";
+                    let (cw, _) = measure_single_line(hdc, lab, FONT_CHIP, false);
                     let w = cw + 20;
+                    chip_row(&mut items, &mut y, Group::Explain, w + 8, &mut need_w);
+                    let explain_chip_y = y - CHIP_H - 6;
                     let right = PAD + MAXW;
                     items.push(Item::Chip {
                         rect: RECT {
@@ -1174,10 +1237,8 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
         if content.edit.is_some() {
             for item in &mut items {
                 if let Item::Chip { id, enabled, .. } = item {
-                    let forbidden = *id < CHIP_OCR_BASE + engine::OCR_KEYS.len()
-                        || (*id >= CHIP_TR_BASE && *id < CHIP_COPY)
-                        || (*id >= CHIP_EXPLAIN_BASE
-                            && *id < CHIP_EXPLAIN_BASE + content.explain_keys.len())
+                    let forbidden = Group::decode(*id).is_some()
+                        || Group::from_more(*id).is_some()
                         || matches!(
                             *id,
                             CHIP_EXPLAIN
@@ -1244,7 +1305,7 @@ pub fn compute_layout(hwnd: HWND, content: &OverlayContent) -> Layout {
                 label: lab,
                 id: CHIP_SWAP_LANG,
                 active: false,
-                enabled: !content.busy,
+                enabled: !content.busy && content.edit.is_none(),
             });
         }
 

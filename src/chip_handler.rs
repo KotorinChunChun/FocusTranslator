@@ -4,6 +4,7 @@
 use crate::app_state::{self, Mode, main_hwnd, sync_overlay, with_app};
 use crate::config::Config;
 use crate::engine;
+use crate::engine::choices::Group;
 use crate::overlay;
 use crate::util;
 
@@ -323,9 +324,8 @@ fn run_edit_action(action: impl FnOnce() -> Result<(), String>) {
 /// UIAノード・テキスト編集)。編集セッションと再認識の衝突によるUI操作不能を防ぐ。
 /// overlay_layout 側の無効表示と対で、ハンドラ側でも二重にガードする。
 fn forbidden_while_editing(id: usize) -> bool {
-    // id < CHIP_COPY はOCRチップ(CHIP_OCR_BASE..)と翻訳チップ(CHIP_TR_BASE..)の全域
-    id < overlay::CHIP_COPY
-        || (overlay::CHIP_EXPLAIN_BASE..overlay::CHIP_UIA_NODE_BASE).contains(&id)
+    Group::decode(id).is_some()
+        || Group::from_more(id).is_some()
         || matches!(
             id,
             overlay::CHIP_EXPLAIN
@@ -574,25 +574,24 @@ pub fn handle_chip(id: usize) {
         _ => {}
     }
 
-    if id < overlay::CHIP_TR_BASE {
-        // OCRエンジン切替: 保持画像で再認識→現行エンジンで再翻訳 (SPEC §8)
-        switch_ocr_engine(id, c);
-    } else if (overlay::CHIP_TR_BASE..overlay::CHIP_COPY).contains(&id) {
-        // 翻訳エンジン切替: 現在の原文を選択エンジンで再翻訳 (SPEC §8)
-        switch_tr_engine(id, c);
-    } else if (overlay::CHIP_EXPLAIN_BASE..overlay::CHIP_UIA_NODE_BASE).contains(&id) {
-        // 解説チップ: クリックしたプロファイルの既定解説プロンプトをそのまま送信 (SPECv0.5.2追補)
-        let idx = id - overlay::CHIP_EXPLAIN_BASE;
-        let Some(profile) = with_app(|app| {
-            app.cfg
-                .ready_api_profiles()
-                .nth(idx)
-                .map(|p| p.name.clone())
-        })
-        .flatten() else {
+    if let Some((group, _)) = Group::decode(id) {
+        let Some(row) = overlay::choice(id) else {
             return;
         };
-        chip_explain_with_profile(c, profile);
+        if !row.available
+            || with_app(|a| a.busy || a.live.retained || a.mode == Mode::Idle).unwrap_or(true)
+        {
+            return;
+        }
+        match group {
+            Group::Ocr => switch_ocr_engine(row, c),
+            Group::Translate => switch_tr_engine(row, c),
+            Group::Explain => {
+                if c.cfg.ready_api_profiles().any(|p| p.name == row.key) {
+                    chip_explain_with_profile(c, row.key);
+                }
+            }
+        }
     } else if id == overlay::CHIP_SELECTED_TEXT {
         // 選択中の文字列を(再)採用: 検出済みの選択テキストを原文として採用し再翻訳
         let Some(text) = with_app(|app| app.selected_text.clone())
@@ -904,27 +903,14 @@ fn chip_explain(c: ChipCtx) {
     }
 }
 
-/// OCR/翻訳エンジンチップの押下位置から選択エンジンを解決し、利用可否と初回同意を確認する。
-/// チップの並びは「固定エンジン (llm除く) + 準備済みLLMプロファイル」(overlay_layout と対)。
-/// is_ocr: OCRチップ列なら true (LLMプロファイル選択時に画像送信の同意も確認する)。
-/// 返り値: (選択キー, 固定エンジンか, 実際に設定するエンジンキー)。範囲外・利用不可・同意拒否は None。
+/// 表示した候補のキーを使用し、実行直前にも利用可否と同意を確認する。
 fn resolve_engine_chip(
-    idx: usize,
-    fixed_keys: &[&str],
+    row: engine::choices::Choice,
     cfg: &Config,
     is_ocr: bool,
 ) -> Option<(String, bool, String)> {
-    let mut keys = Vec::new();
-    for k in fixed_keys.iter() {
-        if *k != "llm" {
-            keys.push(k.to_string());
-        }
-    }
-    for prof in cfg.ready_api_profiles() {
-        keys.push(prof.name.clone());
-    }
-    let selected_key = keys.get(idx)?.clone();
-    let is_fixed = fixed_keys.iter().any(|k| *k == selected_key && *k != "llm");
+    let selected_key = row.key;
+    let is_fixed = !row.profile;
     let target = if is_fixed {
         selected_key.clone()
     } else {
@@ -963,11 +949,8 @@ fn resolve_engine_chip(
 }
 
 /// OCRエンジン切替チップ: 保持画像で再認識→現行エンジンで再翻訳 (SPEC §8)
-fn switch_ocr_engine(id: usize, c: ChipCtx) {
-    let idx = id - overlay::CHIP_OCR_BASE;
-    let Some((selected_key, is_fixed, target_ocr)) =
-        resolve_engine_chip(idx, &engine::OCR_KEYS, &c.cfg, true)
-    else {
+fn switch_ocr_engine(row: engine::choices::Choice, c: ChipCtx) {
+    let Some((selected_key, is_fixed, target_ocr)) = resolve_engine_chip(row, &c.cfg, true) else {
         return;
     };
     let new_gen = with_app(|app| {
@@ -977,6 +960,7 @@ fn switch_ocr_engine(id: usize, c: ChipCtx) {
             app.cur_ocr = selected_key.clone();
         } else {
             app.cur_ocr = "llm".to_string();
+            app.ocr_profile = selected_key.clone();
             app.cfg.active_api_profile = selected_key.clone();
         }
         app.cfg.save();
@@ -1015,14 +999,12 @@ fn switch_ocr_engine(id: usize, c: ChipCtx) {
 }
 
 /// 翻訳エンジン切替チップ: 現在の原文を選択エンジンで再翻訳 (SPEC §8)
-fn switch_tr_engine(id: usize, c: ChipCtx) {
+fn switch_tr_engine(row: engine::choices::Choice, c: ChipCtx) {
     if c.source.is_empty() {
         return;
     }
-    let idx = id - overlay::CHIP_TR_BASE;
-    let Some((selected_key, is_fixed, target_tr)) =
-        resolve_engine_chip(idx, &engine::TR_KEYS, &c.cfg, false)
-    else {
+
+    let Some((selected_key, is_fixed, target_tr)) = resolve_engine_chip(row, &c.cfg, false) else {
         return;
     };
     let new_gen = with_app(|app| {

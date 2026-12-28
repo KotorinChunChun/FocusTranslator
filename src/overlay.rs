@@ -4,6 +4,11 @@
 // - 余白部分は WM_NCHITTEST で HTTRANSPARENT を返し背面へクリック透過
 // - レイアウト計算は overlay_layout モジュールに委譲
 use crate::capture::Captured;
+use crate::engine::choices::{Choice, Group};
+mod picker;
+pub fn dismiss_menu(hwnd: HWND) -> bool {
+    picker::dismiss(hwnd)
+}
 
 use crate::image_edit;
 use crate::overlay_layout::{self, Item, Layout};
@@ -33,8 +38,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{PCWSTR, w};
 
 // チップID (main へ WM_APP_CHIP で通知)
-pub const CHIP_OCR_BASE: usize = 0; // 0..=4
-pub const CHIP_TR_BASE: usize = 10; // 10..=13
 pub const CHIP_COPY: usize = 100;
 pub const CHIP_CLOSE: usize = 101;
 pub const CHIP_COPY_SRC: usize = 102;
@@ -93,9 +96,6 @@ pub const CHIP_SELECTED_TEXT: usize = 126;
 /// これまでの矩形を選択状態にする (SPECv0.5.2追補)。全体画像を保持していないセッションでは
 /// 非表示 (has_full == false)。
 pub const CHIP_EDIT_RESTORE_FULL: usize = 127;
-/// 解説のLLMプロファイル別ボタン基点 (SPECv0.5.2追補: OCR/翻訳チップと同様、
-/// 呼び出し可能なプロファイル1つにつき1ボタン。CHIP_UIA_NODE_BASE(200)未満に収める)
-pub const CHIP_EXPLAIN_BASE: usize = 150;
 
 /// テキストのインライン編集対象ブロック
 #[derive(Clone, Copy, PartialEq, Default)]
@@ -195,25 +195,13 @@ pub struct OverlayContent {
     pub tr_engine_detail: Option<String>,
     /// 解説を生成するLLMの表示名 (解説結果ブロックの見出し用。例: "Gemini")
     pub explain_engine: String,
-    /// 解説チップに並べる呼び出し可能なLLMプロファイル名一覧 (SPECv0.5.2追補:
-    /// OCR/翻訳と同様にプロファイルごとにボタン化する)
-    pub explain_keys: Vec<String>,
-    pub explain_labels: Vec<String>,
-    pub explain_enabled: Vec<bool>,
-    /// 現在の解説を生成したプロファイル名 (チップのアクティブ表示用)
-    pub cur_explain_chip_key: String,
+    pub engines: [Vec<Choice>; 3],
+    pub expanded: bool,
+    pub all: bool,
     /// 直近の認識が UIA 経路(OCR不要)で得られたか
     pub via_uia: bool,
     /// 直近の原文がクリップボードのテキスト取り込みか (SPECv0.5.4 §20: 見出しの出し分け用)
     pub via_clipboard: bool,
-    pub ocr_keys: Vec<String>,
-    pub ocr_labels: Vec<String>,
-    pub ocr_enabled: Vec<bool>,
-    pub cur_ocr_chip_key: String,
-    pub tr_keys: Vec<String>,
-    pub tr_labels: Vec<String>,
-    pub tr_enabled: Vec<bool>,
-    pub cur_tr_chip_key: String,
     pub explanation: Option<String>,
     pub explaining: bool,
     /// OCR(再認識)の実行中。OCR結果ブロックへ処理中表示を出す (SPECv0.5.4 §6)
@@ -528,6 +516,7 @@ pub fn apply_boss_guard(hwnd: HWND, enabled: bool) {
 
 /// 内容を更新し、アンカー位置に合わせて表示する
 pub fn update(hwnd: HWND, mut content: OverlayContent) {
+    picker::dismiss(hwnd);
     // 画像編集モードの実データは EDIT (overlay.rs内) が唯一の情報源。
     // 呼び出し側が古いスナップショットで content.edit を上書きしないよう、ここで都度差し替える。
     content.edit = EDIT.with(|e| {
@@ -611,6 +600,7 @@ pub fn update(hwnd: HWND, mut content: OverlayContent) {
 }
 
 pub fn hide(hwnd: HWND) {
+    picker::dismiss(hwnd);
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
@@ -681,7 +671,7 @@ fn is_fixed_chip(id: usize) -> bool {
 }
 
 /// チップのヒットテスト (WM_MOUSEMOVE / WM_LBUTTONDOWN で共用)
-fn hit_test_chip(x: i32, y: i32) -> Option<usize> {
+fn hit_test_chip(x: i32, y: i32, hover: bool) -> Option<usize> {
     LAYOUT.with(|l| {
         let sy = CONTENT.with(|c| c.borrow().scroll_y);
         l.borrow().items.iter().find_map(|it| match it {
@@ -692,7 +682,12 @@ fn hit_test_chip(x: i32, y: i32) -> Option<usize> {
                 let off = if is_fixed_chip(*id) { 0 } else { sy };
                 r.top -= off;
                 r.bottom -= off;
-                if *enabled && x >= r.left && x < r.right && y >= r.top && y < r.bottom {
+                if (*enabled || (hover && Group::decode(*id).is_some()))
+                    && x >= r.left
+                    && x < r.right
+                    && y >= r.top
+                    && y < r.bottom
+                {
                     Some(*id)
                 } else {
                     None
@@ -822,6 +817,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
         }
         windows::Win32::UI::WindowsAndMessaging::WM_MOUSEWHEEL => {
             let delta = ((wparam.0 >> 16) & 0xFFFF) as i16;
+            if picker::wheel(hwnd, delta < 0) {
+                return LRESULT(0);
+            }
             // WM_MOUSEWHEEL の座標はスクリーン座標なのでクライアント座標へ変換する
             let sx = (lparam.0 & 0xFFFF) as i16 as i32;
             let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
@@ -876,7 +874,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
             MOUSE_POS.with(|p| *p.borrow_mut() = (x, y));
-            let hit = hit_test_chip(x, y);
+            let hit = picker::hover(hwnd, x, y).unwrap_or_else(|| hit_test_chip(x, y, true));
             let changed = HOVER_ID.with(|h| {
                 let mut h = h.borrow_mut();
                 if *h != hit {
@@ -897,7 +895,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                     Some(id)
                         if id >= CHIP_UIA_NODE_BASE
                             || id == CHIP_SELECTED_TEXT
-                            || llm_profile_key_for_chip(id).is_some() =>
+                            || Group::decode(id).is_some() =>
                     {
                         TOOLTIP_PENDING.with(|t| *t.borrow_mut() = Some(id));
                         unsafe {
@@ -1024,7 +1022,10 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             let _ = crate::app_state::activate_overlay_target();
             let x = (lparam.0 & 0xFFFF) as i16 as i32;
             let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
-            let hit = hit_test_chip(x, y);
+            if picker::click(hwnd, x, y) {
+                return LRESULT(0);
+            }
+            let hit = hit_test_chip(x, y, false);
             if let Some(id) = hit {
                 let main = CONTENT.with(|c| c.borrow().main_hwnd);
                 unsafe {
@@ -1300,6 +1301,7 @@ fn paint(hwnd: HWND) {
             }
         });
 
+        picker::paint(mem);
         draw_tooltip(mem, w, h);
 
         windows::Win32::Graphics::Gdi::BitBlt(
@@ -1329,26 +1331,13 @@ fn paint(hwnd: HWND) {
 const TOOLTIP_MAX_W: i32 = 360;
 const TOOLTIP_PAD: i32 = 8;
 
-/// チップIDがOCR/翻訳/解説のLLMプロファイル別チップに対応する場合、そのプロファイル名を返す
-/// (SPECv0.5.5)。固定エンジン(oneocr/win/paddle/local/deepl/google)のチップはNoneを返す
-/// — sync_overlay() が ocr_keys/tr_keys へ「固定エンジン群→呼び出し可能なLLMプロファイル名」の
-/// 順で詰めているため、キー文字列がエンジンの固定リストに含まれるかで判定できる。
+pub fn choice(id: usize) -> Option<Choice> {
+    let (g, index) = Group::decode(id)?;
+    CONTENT.with(|c| c.borrow().engines[g as usize].get(index).cloned())
+}
+
 fn llm_profile_key_for_chip(id: usize) -> Option<String> {
-    CONTENT.with(|c| {
-        let c = c.borrow();
-        let key = if id < CHIP_OCR_BASE + c.ocr_keys.len() {
-            c.ocr_keys.get(id - CHIP_OCR_BASE)?
-        } else if id >= CHIP_TR_BASE && id < CHIP_TR_BASE + c.tr_keys.len() {
-            c.tr_keys.get(id - CHIP_TR_BASE)?
-        } else if id >= CHIP_EXPLAIN_BASE && id < CHIP_EXPLAIN_BASE + c.explain_keys.len() {
-            c.explain_keys.get(id - CHIP_EXPLAIN_BASE)?
-        } else {
-            return None;
-        };
-        let is_fixed_engine = crate::engine::OCR_KEYS.contains(&key.as_str())
-            || crate::engine::TR_KEYS.contains(&key.as_str());
-        (!is_fixed_engine).then(|| key.clone())
-    })
+    choice(id).filter(|row| row.profile).map(|row| row.key)
 }
 
 /// 指定LLMプロファイルについて、直近1時間の送信回数・トークン数を集計し
@@ -1370,6 +1359,8 @@ fn draw_tooltip(mem: HDC, win_w: i32, win_h: i32) {
     let Some((id, mx, my)) = shown else { return };
     let text = if llm_profile_key_for_chip(id).is_some() {
         LLM_USAGE_TOOLTIP.with(|t| t.borrow().clone())
+    } else if let Some(row) = choice(id) {
+        row.reason().map(str::to_owned)
     } else {
         CONTENT.with(|c| {
             let c = c.borrow();
